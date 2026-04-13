@@ -1,0 +1,91 @@
+<main>
+  <div class="header-bar">
+    <h1 style="margin:0;">🍿 Movies & TV Feed</h1>
+    <select [ngModel]="feedService.sortDirection()" (ngModelChange)="feedService.sortDirection.set($event)"
+      class="sort-select">
+      <option value="newest">Newest First</option>
+      <option value="oldest">Oldest First</option>
+    </select>
+  </div>
+
+  <details class="controls">
+    <summary>⚙️ Manage Feed Sources</summary>
+    <div class="source-input-group">
+      <input #newSource type="text" placeholder="Add RSS URL...">
+      <button (click)="addFeed(newSource.value); newSource.value = ''">Add Feed</button>
+    </div>
+    <ul class="source-list">
+      @for (source of feedService.sources(); track source) {
+      <li>
+        <span class="source-url">{{ source }}</span>
+        <button (click)="feedService.removeSource(source)" class="remove-btn">Remove</button>
+      </li>
+      }
+    </ul>
+  </details>
+
+  <div class="filters">
+    @for (source of feedService.availableSources(); track source) {
+    <button class="pill" [class.active]="feedService.activeFilter() === source"
+      (click)="feedService.activeFilter.set(source)">
+      <span [innerHTML]="source"></span>
+    </button>
+    }
+  </div>
+
+  @if (feedService.isLoading()) {
+  <div class="loading-state">
+    <h2>Loading latest scoops... 🎬</h2>
+  </div>
+  } @else {
+  <div class="grid">
+    @for (item of feedService.displayedItems(); track item.link; let i = $index) {
+    <article class="card" (click)="openArticle(item, $event)">
+      <div class="card-image-container">
+        @if (item.extractedImage) {
+        <img [src]="item.extractedImage" [attr.loading]="i < 4 ? 'eager' : 'lazy'" alt="Article image">
+        } @else {
+        <div class="no-image">Read Article</div>
+        }
+        <span class="source-badge" [innerHTML]="item.sourceName"></span>
+      </div>
+
+      <div class="card-content">
+        <h3 class="card-title">
+          <a [href]="item.link" [innerHTML]="item.title"></a>
+        </h3>
+        <p class="snippet">{{ extractText(item.description) }}</p>
+        <div class="card-footer">
+          <span class="author">{{ item.author || 'Staff' }}</span>
+          <span>{{ item.pubDate | date:'mediumDate' }}</span>
+        </div>
+      </div>
+    </article>
+    } @empty {
+    <div class="empty-state">
+      <p>No articles found. Try adjusting your sources!</p>
+    </div>
+    }
+  </div>
+
+  <div #scrollAnchor class="scroll-anchor"></div>
+  }
+</main>
+
+@if (selectedArticle(); as article) {
+<div class="reader-overlay">
+  <div class="reader-header">
+    <button class="close-btn" (click)="closeArticle()">← Back to Feed</button>
+    <a [href]="article.link" target="_blank" class="open-web-btn">Open in Web Browser</a>
+  </div>
+  <div class="reader-content-wrapper">
+    <h1 [innerHTML]="article.title"></h1>
+    <div class="reader-meta">
+      <span class="source-tag" [innerHTML]="article.sourceName"></span>
+      <span>{{ article.pubDate | date:'fullDate' }}</span>
+    </div>
+
+    <div class="html-content" [innerHTML]="(article.content || article.description) | safeHtml"></div>
+  </div>
+</div>
+}

@@ -1,0 +1,14 @@
+{
+  "name": "cinescope-stubs",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Monorepo containing stubs for the cinescope project",
+  "workspaces": [
+    "*"
+  ],
+  "scripts": {
+    "start:feed-runner": "npm run start -w feed-runner",
+    "build:feed-runner": "npm run build -w feed-runner",
+    "test:feed-runner": "npm run test -w feed-runner"
+  }
+}
