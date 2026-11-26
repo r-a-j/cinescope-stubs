@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#000000">
+    <title>CineScope · Recommender Lab</title>
+    <link rel="icon" type="image/png" href="/assets/brand/favicon.png">
+    <link rel="stylesheet" href="/styles.css">
+    <script src="/app.js" defer></script>
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="sidebar">
+        <a class="brand" href="/" aria-label="CineScope Recommender Lab home">
+          <img class="brand-logo" src="/assets/brand/logo-header.svg" alt="CineScope">
+          <img class="brand-icon" src="/assets/brand/favicon.png" alt="" aria-hidden="true">
+          <span class="brand-copy">RECOMMENDER LAB</span>
+        </a>
+        <div class="sidebar-label">WORKSPACE</div>
+        <nav class="side-nav" aria-label="Workspace sections">
+          <a class="nav-link active" href="#overview"><span class="nav-icon">◫</span>Overview</a>
+          <a class="nav-link" href="#catalog"><span class="nav-icon">▤</span>Movie catalog</a>
+          <a class="nav-link" href="#pipeline"><span class="nav-icon">⟳</span>Ingestion</a>
+          <a class="nav-link" href="#tables"><span class="nav-icon">▦</span>Data tables</a>
+        </nav>
+        <div class="sidebar-bottom">
+          <div class="local-card">
+            <span class="local-indicator"></span>
+            <div><strong>LOCAL WORKSPACE</strong><small>Data stays on this machine</small></div>
+          </div>
+          <p class="sidebar-foot">Research build <span>·</span> 0.1</p>
+        </div>
+      </aside>
+
+      <main class="main-content">
+        <header class="topbar">
+          <div class="breadcrumb">RESEARCH <span>/</span> MOVIE SIMILARITY</div>
+          <div class="topbar-actions">
+            <span class="connection-pill"><span class="live-dot"></span>LOCAL DATABASE</span>
+            <button id="refresh-button" class="icon-button" type="button" aria-label="Refresh dashboard" title="Refresh dashboard">↻</button>
+          </div>
+        </header>
+
+        <section id="overview" class="page-heading">
+          <div>
+            <div class="eyebrow"><span class="eyebrow-line"></span>RECOMMENDATION RESEARCH</div>
+            <h1>Movie intelligence,<br><em>under the microscope.</em></h1>
+            <p class="heading-copy">Explore the catalog, inspect enriched features, and keep an eye on the ingest pipeline.</p>
+          </div>
+          <div class="database-chip">
+            <span class="chip-label">ACTIVE DATABASE</span>
+            <strong id="database-name">—</strong>
+            <span class="chip-subtitle">SQLite · read locally</span>
+          </div>
+        </section>
+
+        <div id="notice" class="notice" role="status" hidden></div>
+
+        <section class="catalog-progress" aria-labelledby="progress-heading">
+          <div class="progress-main">
+            <div class="progress-heading-row">
+              <div>
+                <div class="eyebrow">CATALOG COVERAGE</div>
+                <h2 id="progress-heading">TMDB enrichment progress</h2>
+              </div>
+              <strong id="progress-percent" class="progress-percent">0%</strong>
+            </div>
+            <progress id="catalog-progress-bar" max="100" value="0" aria-label="Enriched movie IDs"></progress>
+            <div class="progress-counts">
+              <strong id="progress-completed">— enriched / — total</strong>
+              <span id="progress-remaining">— remaining</span>
+            </div>
+            <span id="progress-source" class="progress-source">Waiting for the local TMDB ID export</span>
+          </div>
+          <div class="export-refresh-card">
+            <strong>DAILY TMDB ID EXPORT</strong>
+            <span id="export-refresh-status">Refresh the current ID snapshot and update catalog progress.</span>
+            <span id="export-diff" class="export-diff"></span>
+            <button id="refresh-export" class="secondary-button" type="button">Fetch today’s IDs <span>↻</span></button>
+            <button id="open-changes" class="secondary-button" type="button">Review changes <span>↗</span></button>
+          </div>
+        </section>
+
+        <section class="metric-grid" aria-label="Catalog summary">
+          <article class="metric-card metric-primary">
+            <div class="metric-top"><span>CATALOG TITLES</span><span class="metric-icon">▤</span></div>
+            <strong id="metric-movies" class="metric-value">—</strong>
+            <span class="metric-foot">Enriched movie records</span>
+          </article>
+          <article class="metric-card">
+            <div class="metric-top"><span>TMDB AVERAGE</span><span class="metric-icon">✳</span></div>
+            <strong id="metric-rating" class="metric-value">—</strong>
+            <span class="metric-foot">Mean catalog vote average</span>
+          </article>
+          <article class="metric-card">
+            <div class="metric-top"><span>KEYWORD LINKS</span><span class="metric-icon">⌗</span></div>
+            <strong id="metric-keywords" class="metric-value">—</strong>
+            <span class="metric-foot">Movie-to-keyword associations</span>
+          </article>
+          <article class="metric-card">
+            <div class="metric-top"><span>PEOPLE IN GRAPH</span><span class="metric-icon">◎</span></div>
+            <strong id="metric-people" class="metric-value">—</strong>
+            <span class="metric-foot"><span id="metric-credits">—</span> cast &amp; crew credits</span>
+          </article>
+        </section>
+
+        <section class="workspace-grid">
+          <div class="primary-column">
+            <section id="catalog" class="panel catalog-panel">
+              <div class="panel-heading">
+                <div>
+                  <div class="eyebrow">01 <span class="eyebrow-line"></span> CATALOG EXPLORER</div>
+                  <h2>Movie records</h2>
+                </div>
+                <span id="result-count" class="result-count">Loading…</span>
+              </div>
+              <div class="filter-row">
+                <label class="search-box">
+                  <span aria-hidden="true">⌕</span>
+                  <input id="search-input" type="search" placeholder="Search title…" autocomplete="off">
+                  <kbd>↵</kbd>
+                </label>
+                <select id="genre-filter" aria-label="Filter by genre">
+                  <option value="">All genres</option>
+                </select>
+                <select id="sort-select" aria-label="Sort movies">
+                  <option value="title:asc">Title A–Z</option>
+                  <option value="year:desc">Newest release</option>
+                  <option value="rating:desc">Highest rated</option>
+                  <option value="popularity:desc">Most popular</option>
+                  <option value="fetched:desc">Recently fetched</option>
+                </select>
+              </div>
+              <div class="table-wrap">
+                <table class="movie-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">TITLE</th>
+                      <th scope="col">GENRES</th>
+                      <th scope="col">KEYWORDS</th>
+                      <th scope="col">RATING</th>
+                      <th scope="col">POPULARITY</th>
+                    </tr>
+                  </thead>
+                  <tbody id="movie-rows">
+                    <tr><td class="empty-cell" colspan="5">Loading the local catalog…</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <div class="table-footer">
+                <span id="page-label">—</span>
+                <div class="pagination">
+                  <button id="previous-page" class="page-button" type="button" aria-label="Previous page" disabled>←</button>
+                  <button id="next-page" class="page-button" type="button" aria-label="Next page" disabled>→</button>
+                </div>
+              </div>
+            </section>
+
+            <section id="pipeline" class="panel pipeline-panel">
+              <div class="panel-heading">
+                <div>
+                  <div class="eyebrow">02 <span class="eyebrow-line"></span> DATA PIPELINE</div>
+                  <h2>Ingestion control</h2>
+                </div>
+                <span id="ingestion-status" class="status-badge">IDLE</span>
+              </div>
+              <div class="pipeline-content">
+                <div class="pipeline-track" aria-label="Research workflow stages">
+                  <div class="pipeline-stage stage-done">
+                    <span class="stage-node">✓</span>
+                    <div><strong>ID EXPORT</strong><small>Local source file</small></div>
+                  </div>
+                  <div class="pipeline-stage" id="metadata-stage">
+                    <span class="stage-node">02</span>
+                    <div><strong>TMDB METADATA</strong><small id="metadata-stage-note">Ready to enrich</small></div>
+                  </div>
+                  <div class="pipeline-stage stage-pending">
+                    <span class="stage-node">03</span>
+                    <div><strong>FEATURE MODEL</strong><small>Next research step</small></div>
+                  </div>
+                  <div class="pipeline-stage stage-pending">
+                    <span class="stage-node">04</span>
+                    <div><strong>CLUSTER REVIEW</strong><small>Awaiting feature data</small></div>
+                  </div>
+                </div>
+                <div class="ingestion-controls">
+                  <div class="ingestion-copy">
+                    <strong id="ingestion-summary">No batch running</strong>
+                    <span id="ingestion-detail">Starts a small local batch; credentials stay in Python.</span>
+                  </div>
+                  <div class="batch-actions">
+                    <label class="visually-hidden" for="batch-size">Batch size</label>
+                    <select id="batch-size">
+                      <option value="10">10 movies</option>
+                      <option value="25">25 movies</option>
+                      <option value="100">100 movies</option>
+                    </select>
+                    <button id="run-batch" class="primary-button" type="button">Enrich next batch <span>↗</span></button>
+                  </div>
+                </div>
+              </div>
+              <p class="privacy-note"><span>●</span> Runs on localhost · 5 requests/sec · no token sent to the browser</p>
+            </section>
+          </div>
+
+          <aside class="secondary-column">
+            <section class="panel detail-panel">
+              <div class="panel-heading detail-heading">
+                <div>
+                  <div class="eyebrow">SELECTED RECORD</div>
+                  <h2 id="detail-title">Pick a movie</h2>
+                </div>
+                <span id="detail-id" class="id-pill">—</span>
+              </div>
+              <div id="movie-detail" class="detail-body">
+                <div class="detail-empty"><span>◉</span><p>Select a catalog row to inspect normalized features and the source response.</p></div>
+              </div>
+            </section>
+
+            <section id="tables" class="panel tables-panel">
+              <div class="panel-heading compact-heading">
+                <div>
+                  <div class="eyebrow">03 <span class="eyebrow-line"></span> SQLITE</div>
+                  <h2>Data tables</h2>
+                </div>
+                <span id="table-count" class="subtle-count">—</span>
+              </div>
+              <ul id="table-list" class="table-list">
+                <li class="table-list-empty">Reading local schema…</li>
+              </ul>
+            </section>
+          </aside>
+        </section>
+
+        <dialog id="changes-dialog" class="changes-dialog" aria-labelledby="changes-heading">
+          <div class="changes-content">
+            <div class="changes-heading">
+              <div>
+                <div class="eyebrow">CATALOG CONSISTENCY</div>
+                <h2 id="changes-heading">Snapshot &amp; enrichment changes</h2>
+              </div>
+              <button id="close-changes" class="icon-button" type="button" aria-label="Close changes view">×</button>
+            </div>
+            <div id="change-scope-tabs" class="change-tabs" role="tablist" aria-label="Comparison scope">
+              <button class="change-tab active" type="button" role="tab" aria-selected="true" data-scope="snapshot">Daily snapshots</button>
+              <button class="change-tab" type="button" role="tab" aria-selected="false" data-scope="enrichment">Local enrichment</button>
+            </div>
+            <p id="changes-description" class="changes-description"></p>
+            <div id="change-kind-tabs" class="change-tabs change-kind-tabs" role="tablist" aria-label="Change category"></div>
+            <div class="changes-tools">
+              <label class="change-search">
+                <span aria-hidden="true">⌕</span>
+                <input id="changes-search" type="search" placeholder="Search title or TMDB ID…" autocomplete="off">
+              </label>
+              <span id="changes-result-count" class="result-count changes-result-count" aria-live="polite">—</span>
+            </div>
+            <div class="table-wrap changes-table-wrap">
+              <table class="movie-table changes-table">
+                <thead>
+                  <tr><th scope="col">TMDB ID</th><th scope="col">TITLE</th><th scope="col">POPULARITY</th></tr>
+                </thead>
+                <tbody id="changes-rows">
+                  <tr><td class="empty-cell" colspan="3">Loading changes…</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="table-footer">
+              <span id="changes-page-label">—</span>
+              <div class="pagination">
+                <button id="changes-previous-page" class="page-button" type="button" aria-label="Previous changes page" disabled>←</button>
+                <button id="changes-next-page" class="page-button" type="button" aria-label="Next changes page" disabled>→</button>
+              </div>
+            </div>
+          </div>
+        </dialog>
+
+        <footer class="footer">
+          <span>CINESCOPE RECOMMENDER LAB</span>
+          <span>Local research workspace <i>·</i> Not production</span>
+        </footer>
+      </main>
+    </div>
+  </body>
+</html>

@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+.venv/
+
+/movie_ids_11_26_2026.json/
+/movie_ids_11_26_2026.json.gz
+/data/
