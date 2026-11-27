@@ -1,7 +1,16 @@
 import unittest
 from datetime import date, datetime, timezone
 
-from recommender_clustering import CatalogItem, InteractionEvent, MediaKey, MediaType, SignalType
+from recommender_clustering import (
+    CatalogItem,
+    ExportKind,
+    InteractionEvent,
+    MediaKey,
+    MediaType,
+    SignalType,
+    compute_weighted_rating,
+    evaluate_ds_eligibility,
+)
 
 
 class MediaKeyTests(unittest.TestCase):
@@ -16,6 +25,20 @@ class MediaKeyTests(unittest.TestCase):
             with self.subTest(invalid_id=invalid_id):
                 with self.assertRaises(ValueError):
                     MediaKey(MediaType.MOVIE, invalid_id)
+
+    def test_declares_all_seven_tmdb_daily_export_kinds(self) -> None:
+        self.assertEqual(
+            {kind.value for kind in ExportKind},
+            {
+                "movie",
+                "tv_series",
+                "person",
+                "collection",
+                "tv_network",
+                "keyword",
+                "production_company",
+            },
+        )
 
 
 class CatalogItemTests(unittest.TestCase):
@@ -42,6 +65,8 @@ class CatalogItemTests(unittest.TestCase):
             vote_count=250,
             genre_ids=genre_ids,
             keyword_ids=(12, 34),
+            budget=10_000_000,
+            revenue=45_000_000,
         )
 
     def test_accepts_valid_metadata_without_retention_deadline(self) -> None:
@@ -50,6 +75,7 @@ class CatalogItemTests(unittest.TestCase):
         self.assertEqual(item.key, MediaKey(MediaType.MOVIE, 456))
         self.assertEqual(item.genre_ids, (18, 53))
         self.assertEqual(item.retrieved_at, self.retrieved_at)
+        self.assertEqual(item.budget, 10_000_000)
 
     def test_rejects_naive_timestamps(self) -> None:
         with self.assertRaisesRegex(ValueError, "timezone-aware"):
@@ -68,6 +94,55 @@ class CatalogItemTests(unittest.TestCase):
             self.make_item(genre_ids=(18, 18))
 
 
+class ScoringAndEligibilityTests(unittest.TestCase):
+    def test_bayesian_weighted_rating_shrinks_single_vote_outliers(self) -> None:
+        self.assertIsNone(compute_weighted_rating(0.0, 0))
+        one_vote_ten = compute_weighted_rating(10.0, 1, prior_mean=6.7, min_votes=50)
+        widely_voted_classic = compute_weighted_rating(8.5, 5000, prior_mean=6.7, min_votes=50)
+        self.assertIsNotNone(one_vote_ten)
+        self.assertIsNotNone(widely_voted_classic)
+        self.assertLess(one_vote_ten, 7.0)
+        self.assertGreater(widely_voted_classic, 8.4)
+
+    def test_ds_eligibility_filters_video_compilations_and_stubs(self) -> None:
+        self.assertTrue(
+            evaluate_ds_eligibility(
+                adult=False,
+                video=False,
+                status="Released",
+                overview="Valid overview.",
+                vote_count=10,
+            )
+        )
+        self.assertFalse(
+            evaluate_ds_eligibility(
+                adult=False,
+                video=True,
+                status="Released",
+                overview="Concert DVD.",
+                vote_count=100,
+            )
+        )
+        self.assertFalse(
+            evaluate_ds_eligibility(
+                adult=False,
+                video=False,
+                status="Rumored",
+                overview="Future rumor.",
+                vote_count=20,
+            )
+        )
+        self.assertFalse(
+            evaluate_ds_eligibility(
+                adult=False,
+                video=False,
+                status="Released",
+                overview="   ",
+                vote_count=20,
+            )
+        )
+
+
 class InteractionEventTests(unittest.TestCase):
     def test_distinct_signals_remain_distinct_for_the_same_title(self) -> None:
         key = MediaKey(MediaType.MOVIE, 789)
@@ -78,6 +153,7 @@ class InteractionEventTests(unittest.TestCase):
 
         self.assertNotEqual(liked.signal_type, dismissed.signal_type)
         self.assertNotEqual(liked.event_id, dismissed.event_id)
+        self.assertEqual(liked.user_id, "local")
 
     def test_rejects_naive_event_timestamp(self) -> None:
         with self.assertRaisesRegex(ValueError, "timezone-aware"):

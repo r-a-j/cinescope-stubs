@@ -1,5 +1,6 @@
 import argparse
 import json
+import logging
 import sqlite3
 import threading
 from datetime import datetime, timedelta, timezone
@@ -8,8 +9,16 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-from .catalog_store import CatalogStore
+from .catalog_store import CatalogStore, decompress_payload, summarize_signal_stream
+from .models import InteractionEvent, MediaKey, MediaType, SignalType
+from .tmdb_exports import (
+    compare_movie_exports,
+    daily_export_path,
+    discover_default_export,
+    resolve_and_download_latest_pair,
+)
 from .tmdb_ingest import (
+    DEFAULT_DATABASE,
     DEFAULT_ENV_FILE,
     DEFAULT_EXPORT,
     PROJECT_ROOT,
@@ -17,15 +26,10 @@ from .tmdb_ingest import (
     iter_movie_records,
     load_access_token,
 )
-from .tmdb_exports import (
-    compare_movie_exports,
-    daily_export_path,
-    download_daily_export,
-)
 
 
 WEB_ROOT = PROJECT_ROOT / "web"
-MAX_BATCH_SIZE = 100
+MAX_BATCH_SIZE = 10_000
 BRAND_ASSETS = {
     "/assets/brand/logo-header.svg": ("assets/brand/logo-header.svg", "image/svg+xml"),
     "/assets/brand/favicon.png": ("assets/brand/favicon.png", "image/png"),
@@ -37,6 +41,7 @@ BRAND_ASSETS = {
 }
 TABLES = (
     "media_catalog",
+    "media_raw_payloads",
     "genres",
     "media_genres",
     "keywords",
@@ -51,7 +56,14 @@ TABLES = (
     "spoken_languages",
     "media_languages",
     "movie_release_dates",
+    "media_edges",
+    "media_watch_providers",
+    "media_videos",
+    "media_reviews",
+    "media_alternative_titles",
+    "interaction_events",
     "ingestion_state",
+    "ingestion_errors",
     "movie_id_inventory",
     "movie_id_snapshot_changes",
 )
@@ -59,8 +71,25 @@ SORT_COLUMNS = {
     "title": "title",
     "year": "release_date",
     "rating": "vote_average",
+    "weighted": "weighted_rating",
+    "votes": "vote_count",
     "popularity": "popularity",
     "fetched": "fetched_at",
+}
+CREW_ROLE_PRIORITY = {
+    "Director": 1,
+    "Co-Director": 2,
+    "Screenplay": 3,
+    "Writer": 4,
+    "Story": 5,
+    "Characters": 6,
+    "Original Music Composer": 7,
+    "Music": 8,
+    "Director of Photography": 9,
+    "Cinematography": 10,
+    "Editor": 11,
+    "Producer": 12,
+    "Executive Producer": 13,
 }
 
 
@@ -80,7 +109,10 @@ def _catalog_summary(connection: sqlite3.Connection) -> dict[str, Any]:
         """
         SELECT
             COUNT(*) AS movies,
-            ROUND(AVG(vote_average), 2) AS average_rating,
+            SUM(CASE WHEN tmdb_active = 1 THEN 1 ELSE 0 END) AS active_movies,
+            SUM(CASE WHEN tmdb_active = 0 THEN 1 ELSE 0 END) AS inactive_movies,
+            SUM(CASE WHEN ds_eligible = 1 THEN 1 ELSE 0 END) AS ds_eligible_movies,
+            ROUND(AVG(CASE WHEN vote_count > 0 THEN vote_average END), 2) AS average_rating,
             SUM(CASE WHEN overview IS NOT NULL AND TRIM(overview) <> '' THEN 1 ELSE 0 END)
                 AS movies_with_overview,
             SUM(CASE WHEN release_date IS NOT NULL AND release_date <> '' THEN 1 ELSE 0 END)
@@ -92,6 +124,9 @@ def _catalog_summary(connection: sqlite3.Connection) -> dict[str, Any]:
     media_count = row["movies"] or 0
     return {
         "movies": media_count,
+        "activeMovies": row["active_movies"] or 0,
+        "inactiveMovies": row["inactive_movies"] or 0,
+        "dsEligibleMovies": row["ds_eligible_movies"] or 0,
         "averageRating": row["average_rating"],
         "overviewCoverage": row["movies_with_overview"] or 0,
         "releaseDateCoverage": row["movies_with_release_date"] or 0,
@@ -99,11 +134,66 @@ def _catalog_summary(connection: sqlite3.Connection) -> dict[str, Any]:
         "keywordLinks": connection.execute("SELECT COUNT(*) FROM media_keywords").fetchone()[0],
         "creditLinks": connection.execute("SELECT COUNT(*) FROM media_credits").fetchone()[0],
         "people": connection.execute("SELECT COUNT(*) FROM people").fetchone()[0],
+        "recommendationEdges": connection.execute(
+            "SELECT COUNT(*) FROM media_edges"
+        ).fetchone()[0],
+        "interactionEvents": connection.execute(
+            "SELECT COUNT(*) FROM interaction_events"
+        ).fetchone()[0],
     }
 
 
 def _serialize_row(row: sqlite3.Row) -> dict[str, Any]:
     return dict(row)
+
+
+def _batch_user_signals(
+    connection: sqlite3.Connection,
+    tmdb_ids: list[int],
+    media_type: str = "movie",
+    user_id: str = "local",
+) -> dict[int, dict[str, bool]]:
+    if not tmdb_ids:
+        return {}
+    placeholders = ",".join("?" for _ in tmdb_ids)
+    rows = connection.execute(
+        f"""
+        SELECT tmdb_id, signal_type
+        FROM interaction_events
+        WHERE user_id = ? AND media_type = ? AND tmdb_id IN ({placeholders})
+        ORDER BY occurred_at ASC, rowid ASC
+        """,
+        (user_id, media_type, *tmdb_ids),
+    ).fetchall()
+    grouped: dict[int, list[str]] = {}
+    for row in rows:
+        grouped.setdefault(row["tmdb_id"], []).append(row["signal_type"])
+    return {tid: summarize_signal_stream(sigs) for tid, sigs in grouped.items()}
+
+
+def _matching_signal_ids(
+    connection: sqlite3.Connection,
+    signal_filter: str,
+    media_type: str = "movie",
+    user_id: str = "local",
+) -> list[int]:
+    rows = connection.execute(
+        """
+        SELECT tmdb_id, signal_type
+        FROM interaction_events
+        WHERE user_id = ? AND media_type = ?
+        ORDER BY occurred_at ASC, rowid ASC
+        """,
+        (user_id, media_type),
+    ).fetchall()
+    grouped: dict[int, list[str]] = {}
+    for row in rows:
+        grouped.setdefault(row["tmdb_id"], []).append(row["signal_type"])
+    return [
+        tid
+        for tid, sigs in grouped.items()
+        if summarize_signal_stream(sigs).get(signal_filter, False)
+    ]
 
 
 class DashboardServer(ThreadingHTTPServer):
@@ -114,26 +204,37 @@ class DashboardServer(ThreadingHTTPServer):
         self,
         server_address: tuple[str, int],
         database_path: Path,
-        export_path: Path = DEFAULT_EXPORT,
+        export_path: Path | None = None,
         env_file: Path = DEFAULT_ENV_FILE,
         export_directory: Path = PROJECT_ROOT / "data" / "exports",
     ):
         self.database_path = database_path
-        self.export_path = (
-            self._saved_export_path(export_path)
-            if export_path == DEFAULT_EXPORT
-            else export_path
-        )
+        # Always ensure database and schema exist so cold starts never return 503.
+        store = CatalogStore(self.database_path)
+        store.close()
+
+        if export_path is None or export_path == DEFAULT_EXPORT:
+            self.export_path = discover_default_export(PROJECT_ROOT, self.database_path)
+        else:
+            self.export_path = export_path
+
         self.export_directory = export_directory
         self.env_file = env_file
         self.ingestion_lock = threading.Lock()
         self.operation_lock = threading.Lock()
+        self.db_write_lock = threading.Lock()
+        self.ingestion_stop_event: threading.Event | None = None
         self.inventory_lock = threading.Lock()
         self.snapshot_lock = threading.Lock()
         self.inventory_fingerprint: tuple[str, int, int] | None = None
         self.ingestion: dict[str, Any] = {
             "status": "idle",
             "target": None,
+            "strategy": "popularity",
+            "minPopularity": None,
+            "excludeVideo": True,
+            "requestsPerSecond": 5,
+            "stopOnError": False,
             "startedAt": None,
             "finishedAt": None,
             "processed": 0,
@@ -148,33 +249,7 @@ class DashboardServer(ThreadingHTTPServer):
             "error": None,
             "comparison": None,
         }
-        if self.database_path.is_file():
-            store = CatalogStore(self.database_path)
-            store.close()
         super().__init__(server_address, DashboardHandler)
-
-    def _saved_export_path(self, fallback: Path) -> Path:
-        if not self.database_path.is_file():
-            return fallback
-        connection = sqlite3.connect(self.database_path)
-        try:
-            has_state = connection.execute(
-                """
-                SELECT 1 FROM sqlite_master
-                WHERE type = 'table' AND name = 'dashboard_state'
-                """
-            ).fetchone()
-            if has_state:
-                row = connection.execute(
-                    "SELECT value FROM dashboard_state WHERE key = 'active_export_path'"
-                ).fetchone()
-                if row and Path(row[0]).is_file():
-                    return Path(row[0])
-        except sqlite3.Error:
-            return fallback
-        finally:
-            connection.close()
-        return fallback
 
     def _refresh_inventory(self, export_path: Path) -> None:
         if not export_path.is_file():
@@ -183,16 +258,17 @@ class DashboardServer(ThreadingHTTPServer):
         fingerprint = (str(export_path.resolve()), file_stat.st_size, file_stat.st_mtime_ns)
         if self.inventory_fingerprint == fingerprint:
             return
-        store = CatalogStore(self.database_path)
-        try:
-            store.replace_movie_id_inventory(
-                iter_movie_records(export_path),
-                export_path,
-                self._export_date(export_path),
-                self._snapshot_token(export_path, file_stat.st_size, file_stat.st_mtime_ns),
-            )
-        finally:
-            store.close()
+        with self.db_write_lock:
+            store = CatalogStore(self.database_path)
+            try:
+                store.replace_movie_id_inventory(
+                    iter_movie_records(export_path),
+                    export_path,
+                    self._export_date(export_path),
+                    self._snapshot_token(export_path, file_stat.st_size, file_stat.st_mtime_ns),
+                )
+            finally:
+                store.close()
         self.inventory_fingerprint = fingerprint
 
     def progress_snapshot(self) -> dict[str, Any]:
@@ -210,15 +286,23 @@ class DashboardServer(ThreadingHTTPServer):
             self._refresh_inventory(export_path)
             connection = _readonly_connection(self.database_path)
             try:
-                total, enriched = connection.execute(
-                    """
-                    SELECT COUNT(*), COUNT(media_catalog.tmdb_id)
-                    FROM movie_id_inventory
-                    LEFT JOIN media_catalog
-                      ON media_catalog.media_type = 'movie'
-                     AND media_catalog.tmdb_id = movie_id_inventory.tmdb_id
-                    """
+                cached = connection.execute(
+                    "SELECT value FROM dashboard_state WHERE key = 'movie_inventory_count'"
                 ).fetchone()
+                if cached and str(cached["value"]).isdigit():
+                    total = int(cached["value"])
+                else:
+                    total = connection.execute(
+                        "SELECT COUNT(*) FROM movie_id_inventory"
+                    ).fetchone()[0]
+                enriched = connection.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM media_catalog m
+                    JOIN movie_id_inventory i ON i.tmdb_id = m.tmdb_id
+                    WHERE m.media_type = 'movie'
+                    """
+                ).fetchone()[0]
             finally:
                 connection.close()
         return {
@@ -226,16 +310,26 @@ class DashboardServer(ThreadingHTTPServer):
             "source": export_path.name,
             "total": total,
             "enriched": enriched,
-            "remaining": total - enriched,
+            "remaining": max(0, total - enriched),
             "percent": round(enriched * 100 / total, 2) if total else 0,
         }
 
-    def start_ingestion(self, limit: int) -> bool:
+    def start_ingestion(
+        self,
+        limit: int | None,
+        *,
+        strategy: str = "sequential",
+        min_popularity: float | None = None,
+        exclude_video: bool = False,
+        requests_per_second: float = 5.0,
+        stop_on_error: bool = True,
+        retry_failed: bool = True,
+    ) -> bool:
         if not self.export_path.is_file():
             return False
         with self.operation_lock:
             if (
-                self.ingestion_snapshot()["status"] == "running"
+                self.ingestion_snapshot()["status"] in {"running", "stopping"}
                 or self.export_refresh_snapshot()["status"] == "running"
             ):
                 return False
@@ -244,6 +338,11 @@ class DashboardServer(ThreadingHTTPServer):
                 self.ingestion = {
                     "status": "running",
                     "target": limit,
+                    "strategy": strategy,
+                    "minPopularity": min_popularity,
+                    "excludeVideo": exclude_video,
+                    "requestsPerSecond": requests_per_second,
+                    "stopOnError": stop_on_error,
                     "startedAt": datetime.now(timezone.utc).isoformat(),
                     "finishedAt": None,
                     "processed": 0,
@@ -251,16 +350,57 @@ class DashboardServer(ThreadingHTTPServer):
                     "notFound": 0,
                     "error": None,
                 }
+                stop_event = threading.Event()
+                self.ingestion_stop_event = stop_event
         worker = threading.Thread(
             target=self._run_ingestion,
-            args=(limit, export_path),
+            args=(limit, export_path, stop_event),
+            kwargs={
+                "strategy": strategy,
+                "min_popularity": min_popularity,
+                "exclude_video": exclude_video,
+                "requests_per_second": requests_per_second,
+                "stop_on_error": stop_on_error,
+                "retry_failed": retry_failed,
+            },
             name="tmdb-ingestion",
             daemon=True,
         )
         worker.start()
         return True
 
-    def _run_ingestion(self, limit: int, export_path: Path) -> None:
+    def stop_ingestion(self) -> bool:
+        with self.ingestion_lock:
+            if self.ingestion["status"] != "running" or self.ingestion_stop_event is None:
+                return False
+            self.ingestion["status"] = "stopping"
+            self.ingestion_stop_event.set()
+            return True
+
+    def _run_ingestion(
+        self,
+        limit: int | None,
+        export_path: Path,
+        stop_event: threading.Event,
+        *,
+        strategy: str = "sequential",
+        min_popularity: float | None = None,
+        exclude_video: bool = False,
+        requests_per_second: float = 5.0,
+        stop_on_error: bool = True,
+        retry_failed: bool = True,
+    ) -> None:
+        def update_progress(processed: int, stored: int, not_found: int, tmdb_id: int) -> None:
+            with self.ingestion_lock:
+                self.ingestion.update(
+                    {
+                        "processed": processed,
+                        "stored": stored,
+                        "notFound": not_found,
+                        "currentId": tmdb_id,
+                    }
+                )
+
         try:
             token = load_access_token(self.env_file)
             processed, stored, not_found = ingest_export(
@@ -269,30 +409,52 @@ class DashboardServer(ThreadingHTTPServer):
                 token,
                 limit,
                 "en-US",
-                requests_per_second=5,
+                requests_per_second=requests_per_second,
+                stop_event=stop_event,
+                stop_on_error=stop_on_error,
+                progress_callback=update_progress,
+                strategy=strategy,
+                min_popularity=min_popularity,
+                exclude_video=exclude_video,
+                retry_failed=retry_failed,
             )
-            status = "completed"
+            status = "stopped" if stop_event.is_set() else "completed"
             error = None
-        except (OSError, RuntimeError, ValueError, sqlite3.Error) as exception:
-            processed = stored = not_found = 0
+        except Exception as exception:
             status = "failed"
             error = str(exception)
+            logging.getLogger(__name__).exception("TMDB ingestion failed")
+            try:
+                with self.db_write_lock:
+                    store = CatalogStore(self.database_path)
+                    try:
+                        store.record_ingestion_error("run", error)
+                    finally:
+                        store.close()
+            except (OSError, sqlite3.Error):
+                logging.getLogger(__name__).exception("Unable to persist TMDB ingestion error")
         with self.ingestion_lock:
             self.ingestion.update(
                 {
                     "status": status,
-                    "processed": processed,
-                    "stored": stored,
-                    "notFound": not_found,
                     "error": error,
                     "finishedAt": datetime.now(timezone.utc).isoformat(),
                 }
             )
+            if status in {"completed", "stopped"}:
+                self.ingestion.update(
+                    {
+                        "processed": processed,
+                        "stored": stored,
+                        "notFound": not_found,
+                    }
+                )
+            self.ingestion_stop_event = None
 
     def start_export_refresh(self) -> bool:
         with self.operation_lock:
             if (
-                self.ingestion_snapshot()["status"] == "running"
+                self.ingestion_snapshot()["status"] in {"running", "stopping"}
                 or self.export_refresh_snapshot()["status"] == "running"
             ):
                 return False
@@ -314,32 +476,27 @@ class DashboardServer(ThreadingHTTPServer):
 
     def _run_export_refresh(self) -> None:
         try:
-            today = datetime.now(timezone.utc).date()
-            yesterday = today - timedelta(days=1)
-            current_path = daily_export_path(self.export_directory, today)
-            previous_path = daily_export_path(self.export_directory, yesterday)
-            if not previous_path.is_file():
-                download_daily_export(yesterday, previous_path)
-            if not current_path.is_file():
-                download_daily_export(today, current_path)
+            current_date, current_path, previous_date, previous_path = (
+                resolve_and_download_latest_pair(self.export_directory)
+            )
             with self.snapshot_lock:
                 comparison, added_records, removed_records = compare_movie_exports(
                     current_path, previous_path
                 )
                 comparison.update(
                     {
-                        "currentDate": today.isoformat(),
-                        "previousDate": yesterday.isoformat(),
+                        "currentDate": current_date.isoformat(),
+                        "previousDate": previous_date.isoformat(),
                     }
                 )
-                with self.inventory_lock:
+                with self.inventory_lock, self.db_write_lock:
                     file_stat = current_path.stat()
                     store = CatalogStore(self.database_path)
                     try:
                         store.replace_daily_movie_id_inventory(
                             iter_movie_records(current_path),
                             current_path,
-                            today.isoformat(),
+                            current_date.isoformat(),
                             comparison,
                             added_records,
                             removed_records,
@@ -410,7 +567,7 @@ class DashboardServer(ThreadingHTTPServer):
                     "previousDate": previous_date.isoformat(),
                 }
             )
-            with self.inventory_lock:
+            with self.inventory_lock, self.db_write_lock:
                 store = CatalogStore(self.database_path)
                 try:
                     store.store_snapshot_comparison(
@@ -423,6 +580,22 @@ class DashboardServer(ThreadingHTTPServer):
                 finally:
                     store.close()
             return comparison
+
+    def record_user_interaction(
+        self, tmdb_id: int, signal_type: SignalType, media_type: MediaType = MediaType.MOVIE
+    ) -> dict[str, Any]:
+        event = InteractionEvent(
+            key=MediaKey(media_type, tmdb_id),
+            signal_type=signal_type,
+            occurred_at=datetime.now(timezone.utc),
+        )
+        with self.db_write_lock:
+            store = CatalogStore(self.database_path)
+            try:
+                signals = store.record_interaction(event)
+            finally:
+                store.close()
+        return {"eventId": str(event.event_id), "tmdbId": tmdb_id, "signals": signals}
 
     @staticmethod
     def _export_date(path: Path) -> str | None:
@@ -481,6 +654,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._serve_export()
         elif request.path == "/api/changes":
             self._serve_changes(parse_qs(request.query))
+        elif request.path == "/api/interactions":
+            self._serve_interactions()
         elif request.path.startswith("/api/movies/"):
             self._serve_movie_detail(request.path.removeprefix("/api/movies/"))
         else:
@@ -497,38 +672,178 @@ class DashboardHandler(BaseHTTPRequestHandler):
             else:
                 self._send_json(409, {"error": "An ingestion or export refresh is already running"})
             return
+        if request_path == "/api/ingestion/stop":
+            if self.server.stop_ingestion():
+                self._send_json(202, {"status": "stopping"})
+            else:
+                self._send_json(409, {"error": "No ingestion run is currently running"})
+            return
+        if request_path == "/api/interactions":
+            self._handle_post_interaction()
+            return
         if request_path != "/api/ingestion/start":
             self._send_json(404, {"error": "Not found"})
             return
+
+        payload = self._read_json_body()
+        if payload is None:
+            return
+        if not isinstance(payload, dict):
+            self._send_json(400, {"error": "JSON body must be an object"})
+            return
+
+        all_records = payload.get("all", False)
+        limit = payload.get("limit")
+        if all_records is True and "limit" not in payload:
+            limit = None
+        elif (
+            all_records is not False
+            or isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not 1 <= limit <= MAX_BATCH_SIZE
+        ):
+            self._send_json(
+                400,
+                {
+                    "error": (
+                        f"Provide all=true or an integer limit from 1 to {MAX_BATCH_SIZE}"
+                    )
+                },
+            )
+            return
+
+        strategy = payload.get("strategy", "sequential")
+        if strategy not in {"sequential", "popularity"}:
+            self._send_json(400, {"error": "strategy must be 'popularity' or 'sequential'"})
+            return
+
+        min_pop = payload.get("minPopularity")
+        if min_pop is not None:
+            if isinstance(min_pop, bool) or not isinstance(min_pop, (int, float)) or min_pop < 0:
+                self._send_json(400, {"error": "minPopularity must be a non-negative number"})
+                return
+            min_pop = float(min_pop)
+
+        exclude_video = payload.get("excludeVideo", False)
+        if not isinstance(exclude_video, bool):
+            self._send_json(400, {"error": "excludeVideo must be a boolean"})
+            return
+
+        rps = payload.get("requestsPerSecond", 5)
+        if isinstance(rps, bool) or not isinstance(rps, (int, float)) or not 0 < rps <= 40:
+            self._send_json(400, {"error": "requestsPerSecond must be between 0.5 and 40"})
+            return
+
+        stop_on_error = payload.get("stopOnError", True)
+        if not isinstance(stop_on_error, bool):
+            self._send_json(400, {"error": "stopOnError must be a boolean"})
+            return
+
+        retry_failed = payload.get("retryFailed", True)
+        if not isinstance(retry_failed, bool):
+            self._send_json(400, {"error": "retryFailed must be a boolean"})
+            return
+
+        if not self.server.export_path.is_file():
+            self._send_json(503, {"error": "TMDB movie export file is unavailable"})
+            return
+        if self.server.start_ingestion(
+            limit,
+            strategy=strategy,
+            min_popularity=min_pop,
+            exclude_video=exclude_video,
+            requests_per_second=float(rps),
+            stop_on_error=stop_on_error,
+            retry_failed=retry_failed,
+        ):
+            self._send_json(
+                202,
+                {
+                    "status": "running",
+                    "target": limit,
+                    "mode": "all" if limit is None else "batch",
+                    "strategy": strategy,
+                },
+            )
+        else:
+            self._send_json(409, {"error": "An ingestion batch is already running"})
+
+    def _read_json_body(self) -> Any | None:
         if self.headers.get_content_type() != "application/json":
             self._send_json(415, {"error": "Expected application/json"})
-            return
+            return None
         try:
             content_length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             content_length = 0
-        if content_length < 1 or content_length > 1024:
+        if content_length < 1 or content_length > 4096:
             self._send_json(400, {"error": "Invalid request size"})
-            return
+            return None
         try:
-            payload = json.loads(self.rfile.read(content_length))
+            return json.loads(self.rfile.read(content_length))
         except (json.JSONDecodeError, UnicodeDecodeError):
             self._send_json(400, {"error": "Invalid JSON body"})
+            return None
+
+    def _handle_post_interaction(self) -> None:
+        payload = self._read_json_body()
+        if payload is None:
             return
-        limit = payload.get("limit") if isinstance(payload, dict) else None
-        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_BATCH_SIZE:
-            self._send_json(
-                400,
-                {"error": f"limit must be an integer from 1 to {MAX_BATCH_SIZE}"},
-            )
+        if not isinstance(payload, dict):
+            self._send_json(400, {"error": "JSON body must be an object"})
             return
-        if not self.server.export_path.is_file():
-            self._send_json(503, {"error": "TMDB movie export file is unavailable"})
+        tmdb_id = payload.get("tmdbId")
+        raw_signal = payload.get("signalType")
+        raw_media_type = payload.get("mediaType", "movie")
+        if isinstance(tmdb_id, bool) or not isinstance(tmdb_id, int) or tmdb_id <= 0:
+            self._send_json(400, {"error": "tmdbId must be a positive integer"})
             return
-        if self.server.start_ingestion(limit):
-            self._send_json(202, {"status": "running", "target": limit})
-        else:
-            self._send_json(409, {"error": "An ingestion batch is already running"})
+        try:
+            signal_type = SignalType(raw_signal)
+            media_type = MediaType(raw_media_type)
+        except ValueError:
+            self._send_json(400, {"error": "Unsupported signalType or mediaType"})
+            return
+        try:
+            result = self.server.record_user_interaction(tmdb_id, signal_type, media_type)
+        except (OSError, sqlite3.Error, ValueError) as error:
+            self._send_json(500, {"error": f"Unable to record interaction: {error}"})
+            return
+        self._send_json(201, result)
+
+    def _serve_interactions(self) -> None:
+        connection = self._connect()
+        if connection is None:
+            return
+        try:
+            rows = connection.execute(
+                """
+                SELECT e.event_id, e.media_type, e.tmdb_id, e.signal_type, e.occurred_at,
+                       c.title
+                FROM interaction_events e
+                LEFT JOIN media_catalog c
+                  ON c.media_type = e.media_type AND c.tmdb_id = e.tmdb_id
+                WHERE e.user_id = 'local'
+                ORDER BY e.occurred_at DESC, e.rowid DESC
+                LIMIT 30
+                """
+            ).fetchall()
+            counts = {
+                key: len(_matching_signal_ids(connection, key))
+                for key in ("liked", "disliked", "watched", "watchlist", "dismissed")
+            }
+        except sqlite3.Error as error:
+            self._send_json(500, {"error": f"Unable to read interactions: {error}"})
+            return
+        finally:
+            connection.close()
+        self._send_json(
+            200,
+            {
+                "counts": counts,
+                "recent": [_serialize_row(r) for r in rows],
+            },
+        )
 
     def _has_local_host(self) -> bool:
         host = self.headers.get("Host", "")
@@ -597,11 +912,25 @@ class DashboardHandler(BaseHTTPRequestHandler):
             sort = query.get("sort", ["title"])[0]
             direction = query.get("direction", ["asc"])[0].lower()
             genre_id = int(query["genre"][0]) if query.get("genre") else None
+            min_votes = int(query["minVotes"][0]) if query.get("minVotes") else 0
         except ValueError:
-            self._send_json(400, {"error": "Invalid page, pageSize, or genre filter"})
+            self._send_json(400, {"error": "Invalid page, pageSize, minVotes, or genre filter"})
             return
         if sort not in SORT_COLUMNS or direction not in {"asc", "desc"}:
             self._send_json(400, {"error": "Invalid sort selection"})
+            return
+
+        ds_only = query.get("dsOnly", ["0"])[0] in {"1", "true"}
+        hide_video = query.get("hideVideo", ["0"])[0] in {"1", "true"}
+        signal_filter = query.get("signal", [""])[0].strip()
+        if signal_filter and signal_filter not in {
+            "liked",
+            "disliked",
+            "watched",
+            "watchlist",
+            "dismissed",
+        }:
+            self._send_json(400, {"error": "Invalid signal filter"})
             return
 
         search = query.get("q", [""])[0].strip()[:100]
@@ -627,15 +956,35 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 """
             )
             params.append(genre_id)
-        where = " AND ".join(conditions)
-        sort_column = SORT_COLUMNS[sort]
-        order_by = "DESC" if direction == "desc" else "ASC"
-        offset = (page - 1) * page_size
+        if min_votes > 0:
+            conditions.append("COALESCE(m.vote_count, 0) >= ?")
+            params.append(min_votes)
+        if ds_only:
+            conditions.append("m.ds_eligible = 1")
+        if hide_video:
+            conditions.append("COALESCE(m.video, 0) = 0")
 
         connection = self._connect()
         if connection is None:
             return
         try:
+            if signal_filter:
+                matched_ids = _matching_signal_ids(connection, signal_filter)
+                if not matched_ids:
+                    self._send_json(
+                        200,
+                        {"page": page, "pageSize": page_size, "total": 0, "results": []},
+                    )
+                    return
+                placeholders = ",".join("?" for _ in matched_ids)
+                conditions.append(f"m.tmdb_id IN ({placeholders})")
+                params.extend(matched_ids)
+
+            where = " AND ".join(conditions)
+            sort_column = SORT_COLUMNS[sort]
+            order_by = "DESC" if direction == "desc" else "ASC"
+            offset = (page - 1) * page_size
+
             total = connection.execute(
                 f"SELECT COUNT(*) FROM media_catalog m WHERE {where}", params
             ).fetchone()[0]
@@ -643,11 +992,17 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 f"""
                 SELECT
                     m.tmdb_id, m.title, m.original_title, m.release_date,
-                    m.original_language, m.popularity, m.vote_average, m.vote_count,
+                    m.runtime_minutes, m.original_language, m.popularity,
+                    m.vote_average, m.vote_count, m.weighted_rating,
+                    m.ds_eligible, m.video, m.poster_path,
                     m.tmdb_active, m.inactive_since, m.fetched_at,
-                    (SELECT GROUP_CONCAT(g.name, ', ')
-                     FROM media_genres mg JOIN genres g ON g.id = mg.genre_id
-                     WHERE mg.media_type = m.media_type AND mg.tmdb_id = m.tmdb_id) AS genres,
+                    (SELECT GROUP_CONCAT(name, ', ')
+                     FROM (
+                         SELECT g.name
+                         FROM media_genres mg JOIN genres g ON g.id = mg.genre_id
+                         WHERE mg.media_type = m.media_type AND mg.tmdb_id = m.tmdb_id
+                         ORDER BY g.name
+                     )) AS genres,
                     (SELECT COUNT(*) FROM media_keywords mk
                      WHERE mk.media_type = m.media_type AND mk.tmdb_id = m.tmdb_id) AS keyword_count,
                     (SELECT COUNT(*) FROM media_credits mc
@@ -660,6 +1015,22 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 """,
                 (*params, page_size, offset),
             ).fetchall()
+
+            serialized = [_serialize_row(row) for row in rows]
+            signals_map = _batch_user_signals(
+                connection, [item["tmdb_id"] for item in serialized]
+            )
+            for item in serialized:
+                item["user_signals"] = signals_map.get(
+                    item["tmdb_id"],
+                    {
+                        "liked": False,
+                        "disliked": False,
+                        "watched": False,
+                        "watchlist": False,
+                        "dismissed": False,
+                    },
+                )
         except sqlite3.Error as error:
             self._send_json(500, {"error": f"Unable to search catalog: {error}"})
             return
@@ -671,7 +1042,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 "page": page,
                 "pageSize": page_size,
                 "total": total,
-                "results": [_serialize_row(row) for row in rows],
+                "results": serialized,
             },
         )
 
@@ -702,9 +1073,19 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if connection is None:
             return
         try:
+            existing = {
+                row["name"]
+                for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                )
+            }
             results = [
-                {"name": name, "rows": connection.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0]}
+                {
+                    "name": name,
+                    "rows": connection.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0],
+                }
                 for name in TABLES
+                if name in existing
             ]
         except sqlite3.Error as error:
             self._send_json(500, {"error": f"Unable to inspect catalog tables: {error}"})
@@ -787,7 +1168,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         else:
             select = """
                 catalog.tmdb_id, catalog.title, catalog.popularity, catalog.adult,
-                NULL AS video, 'missing_from_snapshot' AS change_type,
+                catalog.video AS video, 'missing_from_snapshot' AS change_type,
                 NULL AS comparison_date
             """
             from_clause = """
@@ -803,6 +1184,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
             params.extend((search_pattern, search_pattern))
         where = " AND ".join(conditions)
         offset = (page - 1) * page_size
+        order_clause = (
+            "ORDER BY inventory.popularity DESC NULLS LAST, inventory.tmdb_id ASC"
+            if scope == "enrichment" and kind == "not_enriched"
+            else "ORDER BY 1"
+        )
 
         connection = self._connect()
         if connection is None:
@@ -816,7 +1202,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 SELECT {select}
                 FROM {from_clause}
                 WHERE {where}
-                ORDER BY 1
+                {order_clause}
                 LIMIT ? OFFSET ?
                 """,
                 (*params, page_size, offset),
@@ -860,7 +1246,25 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self._send_json(404, {"error": "Movie not found in the local catalog"})
                 return
             result = _serialize_row(row)
-            result["raw_payload"] = json.loads(result.pop("raw_payload_json"))
+
+            if "raw_payload_json" in result:
+                raw_inline = result.pop("raw_payload_json")
+                result["raw_payload"] = json.loads(raw_inline) if raw_inline else {}
+            else:
+                payload_row = connection.execute(
+                    """
+                    SELECT compression, payload_blob
+                    FROM media_raw_payloads
+                    WHERE media_type = 'movie' AND tmdb_id = ?
+                    """,
+                    (tmdb_id,),
+                ).fetchone()
+                result["raw_payload"] = (
+                    decompress_payload(payload_row["compression"], payload_row["payload_blob"])
+                    if payload_row
+                    else {}
+                )
+
             result["genres"] = [
                 _serialize_row(item)
                 for item in connection.execute(
@@ -885,7 +1289,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     (tmdb_id,),
                 )
             ]
-            result["credits"] = [
+
+            credit_rows = [
                 _serialize_row(item)
                 for item in connection.execute(
                     """
@@ -893,11 +1298,48 @@ class DashboardHandler(BaseHTTPRequestHandler):
                            c.billing_order, p.id AS person_id, p.name, p.profile_path
                     FROM media_credits c JOIN people p ON p.id = c.person_id
                     WHERE c.media_type = 'movie' AND c.tmdb_id = ?
-                    ORDER BY c.credit_type, c.billing_order, p.name
                     """,
                     (tmdb_id,),
                 )
             ]
+            cast = sorted(
+                (c for c in credit_rows if c["credit_type"] == "cast"),
+                key=lambda c: (
+                    c["billing_order"] if c["billing_order"] is not None else 9999,
+                    c["name"],
+                ),
+            )
+            crew_raw = [c for c in credit_rows if c["credit_type"] == "crew"]
+            crew_sorted = sorted(
+                crew_raw,
+                key=lambda c: (
+                    CREW_ROLE_PRIORITY.get(c["job"] or "", 99),
+                    c["name"],
+                ),
+            )
+            key_crew_by_person: dict[int, dict[str, Any]] = {}
+            for member in crew_sorted:
+                prio = CREW_ROLE_PRIORITY.get(member["job"] or "", 99)
+                if prio >= 99:
+                    continue
+                pid = member["person_id"]
+                if pid not in key_crew_by_person:
+                    key_crew_by_person[pid] = {
+                        "person_id": pid,
+                        "name": member["name"],
+                        "profile_path": member["profile_path"],
+                        "jobs": [member["job"]],
+                    }
+                elif member["job"] not in key_crew_by_person[pid]["jobs"]:
+                    key_crew_by_person[pid]["jobs"].append(member["job"])
+
+            result["cast"] = cast
+            result["key_crew"] = [
+                {**entry, "job": ", ".join(entry.pop("jobs"))}
+                for entry in key_crew_by_person.values()
+            ]
+            result["credits"] = cast + crew_sorted
+
             result["release_dates"] = [
                 _serialize_row(item)
                 for item in connection.execute(
@@ -923,6 +1365,50 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     (tmdb_id,),
                 )
             ]
+            result["recommendations"] = [
+                _serialize_row(item)
+                for item in connection.execute(
+                    """
+                    SELECT e.target_id AS tmdb_id,
+                           COALESCE(c.title, e.target_title) AS title,
+                           e.edge_kind,
+                           e.target_vote_average AS vote_average,
+                           CASE WHEN c.tmdb_id IS NOT NULL THEN 1 ELSE 0 END AS in_catalog
+                    FROM media_edges e
+                    LEFT JOIN media_catalog c
+                      ON c.media_type = e.target_type AND c.tmdb_id = e.target_id
+                    WHERE e.source_type = 'movie' AND e.source_id = ?
+                    ORDER BY CASE WHEN e.edge_kind = 'recommendation' THEN 0 ELSE 1 END,
+                             e.rank_order ASC
+                    LIMIT 12
+                    """,
+                    (tmdb_id,),
+                )
+            ]
+            result["watch_providers"] = [
+                _serialize_row(item)
+                for item in connection.execute(
+                    """
+                    SELECT region, monetization_type, provider_name
+                    FROM media_watch_providers
+                    WHERE media_type = 'movie' AND tmdb_id = ? AND region IN ('US', 'GB', 'DE', 'FR')
+                    ORDER BY CASE region WHEN 'US' THEN 0 WHEN 'GB' THEN 1 ELSE 2 END,
+                             COALESCE(display_priority, 999), provider_name
+                    LIMIT 12
+                    """,
+                    (tmdb_id,),
+                )
+            ]
+            result["user_signals"] = _batch_user_signals(connection, [tmdb_id]).get(
+                tmdb_id,
+                {
+                    "liked": False,
+                    "disliked": False,
+                    "watched": False,
+                    "watchlist": False,
+                    "dismissed": False,
+                },
+            )
         except (sqlite3.Error, json.JSONDecodeError) as error:
             self._send_json(500, {"error": f"Unable to read movie details: {error}"})
             return
@@ -938,9 +1424,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
         try:
             current = connection.execute(
                 """
-                SELECT tmdb_id, status, updated_at
-                FROM ingestion_state
-                ORDER BY updated_at DESC
+                SELECT i.tmdb_id, i.status, i.updated_at,
+                       COALESCE(c.title, inventory.original_title) AS title
+                FROM ingestion_state i
+                LEFT JOIN media_catalog c
+                  ON c.media_type = i.media_type AND c.tmdb_id = i.tmdb_id
+                LEFT JOIN movie_id_inventory inventory ON inventory.tmdb_id = i.tmdb_id
+                ORDER BY i.updated_at DESC
                 LIMIT 1
                 """
             ).fetchone()
@@ -950,6 +1440,17 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     "SELECT status, COUNT(*) AS count FROM ingestion_state GROUP BY status"
                 )
             }
+            recent_errors = [
+                _serialize_row(row)
+                for row in connection.execute(
+                    """
+                    SELECT error_id, tmdb_id, phase, message, occurred_at
+                    FROM ingestion_errors
+                    ORDER BY error_id DESC
+                    LIMIT 20
+                    """
+                )
+            ]
         except sqlite3.Error as error:
             self._send_json(500, {"error": f"Unable to read ingestion status: {error}"})
             return
@@ -961,6 +1462,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 "run": state,
                 "currentRecord": _serialize_row(current) if current else None,
                 "recordStatuses": status_counts,
+                "recentErrors": recent_errors,
             },
         )
 
@@ -992,7 +1494,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.send_header(
             "Content-Security-Policy",
             "default-src 'self'; connect-src 'self'; script-src 'self'; "
-            "style-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'",
+            "style-src 'self'; font-src 'self'; img-src 'self' data: https://image.tmdb.org; "
+            "base-uri 'none'; frame-ancestors 'none'",
         )
 
     def log_message(self, format_string: str, *args: Any) -> None:
@@ -1004,10 +1507,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--database",
         type=Path,
-        default=PROJECT_ROOT / "data" / "pilot.sqlite3",
-        help="SQLite catalog to inspect (default: data/pilot.sqlite3).",
+        default=DEFAULT_DATABASE,
+        help="SQLite catalog to inspect (default: data/catalog.sqlite3).",
     )
-    parser.add_argument("--export", type=Path, default=DEFAULT_EXPORT)
+    parser.add_argument("--export", type=Path, default=None)
     parser.add_argument(
         "--export-directory",
         type=Path,

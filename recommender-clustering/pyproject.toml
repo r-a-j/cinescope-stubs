@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cinescope-recommender-clustering"
+version = "0.2.0"
+description = "Local TMDB catalog ingestion, interactive management dashboard, and multi-scenario movie/TV clustering & recommendation research lab."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+ds = [
+    "numpy>=1.26",
+    "scipy>=1.12",
+    "scikit-learn>=1.4",
+    "umap-learn>=0.5.6",
+    "hdbscan>=0.8.38",
+    "pandas>=2.2",
+    "pyarrow>=15.0",
+]
+embeddings = [
+    "sentence-transformers>=3.0",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+cinescope-ingest = "recommender_clustering.tmdb_ingest:main"
+cinescope-dashboard = "recommender_clustering.dashboard:main"
+
+[tool.setuptools.packages.find]
+include = ["recommender_clustering*"]

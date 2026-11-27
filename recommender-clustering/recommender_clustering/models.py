@@ -10,6 +10,16 @@ class MediaType(str, Enum):
     TV = "tv"
 
 
+class ExportKind(str, Enum):
+    MOVIE = "movie"
+    TV_SERIES = "tv_series"
+    PERSON = "person"
+    COLLECTION = "collection"
+    TV_NETWORK = "tv_network"
+    KEYWORD = "keyword"
+    PRODUCTION_COMPANY = "production_company"
+
+
 class SignalType(str, Enum):
     WATCHLIST_ADDED = "watchlist_added"
     WATCHLIST_REMOVED = "watchlist_removed"
@@ -18,6 +28,48 @@ class SignalType(str, Enum):
     LIKED = "liked"
     DISLIKED = "disliked"
     DISMISSED = "dismissed"
+
+
+def compute_weighted_rating(
+    vote_average: float | None,
+    vote_count: int | None,
+    prior_mean: float = 6.7,
+    min_votes: float = 50.0,
+) -> float | None:
+    """Compute IMDb-style Bayesian weighted rating to prevent low-vote outliers."""
+    if (
+        vote_average is None
+        or vote_count is None
+        or isinstance(vote_average, bool)
+        or isinstance(vote_count, bool)
+        or vote_count <= 0
+        or not math.isfinite(vote_average)
+    ):
+        return None
+    v = float(vote_count)
+    m = max(1.0, float(min_votes))
+    return round((v / (v + m)) * float(vote_average) + (m / (v + m)) * float(prior_mean), 4)
+
+
+def evaluate_ds_eligibility(
+    *,
+    adult: bool | int | None,
+    video: bool | int | None,
+    status: str | None,
+    overview: str | None,
+    vote_count: int | None,
+    min_votes: int = 3,
+) -> bool:
+    """Determine whether a catalog record has clean, sufficient signal for DS/clustering."""
+    if bool(adult) or bool(video):
+        return False
+    if status not in {"Released", "Ended", "Returning Series"}:
+        return False
+    if not isinstance(overview, str) or not overview.strip():
+        return False
+    if vote_count is None or isinstance(vote_count, bool) or vote_count < min_votes:
+        return False
+    return True
 
 
 def _require_aware_datetime(value: datetime, field_name: str) -> None:
@@ -64,6 +116,13 @@ class CatalogItem:
     vote_count: int | None = None
     genre_ids: tuple[int, ...] = ()
     keyword_ids: tuple[int, ...] = ()
+    budget: int | None = None
+    revenue: int | None = None
+    adult: bool = False
+    video: bool = False
+    wikidata_id: str | None = None
+    weighted_rating: float | None = None
+    ds_eligible: bool = True
 
     def __post_init__(self) -> None:
         if not isinstance(self.key, MediaKey):
@@ -83,29 +142,31 @@ class CatalogItem:
             not isinstance(self.original_language, str) or not self.original_language.strip()
         ):
             raise ValueError("original_language must be a non-empty string or None")
-        if self.runtime_minutes is not None and (
-            isinstance(self.runtime_minutes, bool)
-            or not isinstance(self.runtime_minutes, int)
-            or self.runtime_minutes < 0
-        ):
-            raise ValueError("runtime_minutes must be a non-negative integer or None")
-        if self.vote_count is not None and (
-            isinstance(self.vote_count, bool)
-            or not isinstance(self.vote_count, int)
-            or self.vote_count < 0
-        ):
-            raise ValueError("vote_count must be a non-negative integer or None")
+        for int_field in ("runtime_minutes", "vote_count", "budget", "revenue"):
+            int_val = getattr(self, int_field)
+            if int_val is not None and (
+                isinstance(int_val, bool) or not isinstance(int_val, int) or int_val < 0
+            ):
+                raise ValueError(f"{int_field} must be a non-negative integer or None")
 
-        for field_name in ("popularity", "vote_average"):
+        for field_name in ("popularity", "vote_average", "weighted_rating"):
             value = getattr(self, field_name)
             if value is not None and (
-                isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
             ):
                 raise ValueError(f"{field_name} must be a finite number or None")
         if self.popularity is not None and self.popularity < 0:
             raise ValueError("popularity must be non-negative")
         if self.vote_average is not None and not 0 <= self.vote_average <= 10:
             raise ValueError("vote_average must be between 0 and 10")
+        if self.weighted_rating is not None and not 0 <= self.weighted_rating <= 10:
+            raise ValueError("weighted_rating must be between 0 and 10")
+        if not isinstance(self.adult, bool) or not isinstance(self.video, bool):
+            raise ValueError("adult and video must be booleans")
+        if not isinstance(self.ds_eligible, bool):
+            raise ValueError("ds_eligible must be a boolean")
 
         _validate_id_tuple(self.genre_ids, "genre_ids")
         _validate_id_tuple(self.keyword_ids, "keyword_ids")
@@ -117,6 +178,8 @@ class InteractionEvent:
     signal_type: SignalType
     occurred_at: datetime
     event_id: UUID = field(default_factory=uuid4)
+    user_id: str = "local"
+    note: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.key, MediaKey):
@@ -125,4 +188,8 @@ class InteractionEvent:
             raise ValueError("signal_type must be a SignalType")
         if not isinstance(self.event_id, UUID):
             raise ValueError("event_id must be a UUID")
+        if not isinstance(self.user_id, str) or not self.user_id.strip():
+            raise ValueError("user_id must be a non-empty string")
+        if self.note is not None and not isinstance(self.note, str):
+            raise ValueError("note must be a string or None")
         _require_aware_datetime(self.occurred_at, "occurred_at")

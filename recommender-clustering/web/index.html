@@ -14,28 +14,28 @@
       <aside class="sidebar">
         <a class="brand" href="/" aria-label="CineScope Recommender Lab home">
           <img class="brand-logo" src="/assets/brand/logo-header.svg" alt="CineScope">
-          <img class="brand-icon" src="/assets/brand/favicon.png" alt="" aria-hidden="true">
+          <img class="brand-icon" src="/assets/brand/favicon.png" alt="CineScope">
           <span class="brand-copy">RECOMMENDER LAB</span>
         </a>
         <div class="sidebar-label">WORKSPACE</div>
         <nav class="side-nav" aria-label="Workspace sections">
-          <a class="nav-link active" href="#overview"><span class="nav-icon">◫</span>Overview</a>
-          <a class="nav-link" href="#catalog"><span class="nav-icon">▤</span>Movie catalog</a>
-          <a class="nav-link" href="#pipeline"><span class="nav-icon">⟳</span>Ingestion</a>
-          <a class="nav-link" href="#tables"><span class="nav-icon">▦</span>Data tables</a>
+          <a class="nav-link active" href="#overview" data-section="overview"><span class="nav-icon">◫</span>Overview</a>
+          <a class="nav-link" href="#catalog" data-section="catalog"><span class="nav-icon">▤</span>Movie catalog</a>
+          <a class="nav-link" href="#pipeline" data-section="pipeline"><span class="nav-icon">⟳</span>Ingestion</a>
+          <a class="nav-link" href="#tables" data-section="tables"><span class="nav-icon">▦</span>Data tables</a>
         </nav>
         <div class="sidebar-bottom">
           <div class="local-card">
             <span class="local-indicator"></span>
             <div><strong>LOCAL WORKSPACE</strong><small>Data stays on this machine</small></div>
           </div>
-          <p class="sidebar-foot">Research build <span>·</span> 0.1</p>
+          <p class="sidebar-foot">Research build <span>·</span> 0.2</p>
         </div>
       </aside>
 
       <main class="main-content">
         <header class="topbar">
-          <div class="breadcrumb">RESEARCH <span>/</span> MOVIE SIMILARITY</div>
+          <div class="breadcrumb">RESEARCH <span>/</span> CATALOG &amp; TASTE ENGINE</div>
           <div class="topbar-actions">
             <span class="connection-pill"><span class="live-dot"></span>LOCAL DATABASE</span>
             <button id="refresh-button" class="icon-button" type="button" aria-label="Refresh dashboard" title="Refresh dashboard">↻</button>
@@ -44,14 +44,14 @@
 
         <section id="overview" class="page-heading">
           <div>
-            <div class="eyebrow"><span class="eyebrow-line"></span>RECOMMENDATION RESEARCH</div>
-            <h1>Movie intelligence,<br><em>under the microscope.</em></h1>
-            <p class="heading-copy">Explore the catalog, inspect enriched features, and keep an eye on the ingest pipeline.</p>
+            <div class="eyebrow"><span class="eyebrow-line"></span>PHASE 1 · DATA FOUNDATION</div>
+            <h1>Recommendation Engine,<br><em>Catalog &amp; Taste Lab.</em></h1>
+            <p class="heading-copy">Curate high-signal TMDB metadata, inspect normalized features, and capture local taste signals for clustering.</p>
           </div>
           <div class="database-chip">
             <span class="chip-label">ACTIVE DATABASE</span>
             <strong id="database-name">—</strong>
-            <span class="chip-subtitle">SQLite · read locally</span>
+            <span id="database-subtitle" class="chip-subtitle">SQLite · read locally</span>
           </div>
         </section>
 
@@ -66,7 +66,16 @@
               </div>
               <strong id="progress-percent" class="progress-percent">0%</strong>
             </div>
-            <progress id="catalog-progress-bar" max="100" value="0" aria-label="Enriched movie IDs"></progress>
+            <div class="progress-monitor-row">
+              <progress id="catalog-progress-bar" max="100" value="0" aria-label="Enriched movie IDs"></progress>
+              <div id="ingestion-activity" class="progress-activity" role="status" aria-live="polite" hidden>
+                <span class="progress-spinner" aria-hidden="true"></span>
+                <span class="progress-activity-copy">
+                  <strong id="ingestion-activity-label">EXTRACTION IN PROGRESS</strong>
+                  <small id="ingestion-activity-detail"></small>
+                </span>
+              </div>
+            </div>
             <div class="progress-counts">
               <strong id="progress-completed">— enriched / — total</strong>
               <span id="progress-remaining">— remaining</span>
@@ -86,17 +95,17 @@
           <article class="metric-card metric-primary">
             <div class="metric-top"><span>CATALOG TITLES</span><span class="metric-icon">▤</span></div>
             <strong id="metric-movies" class="metric-value">—</strong>
-            <span class="metric-foot">Enriched movie records</span>
+            <span id="metric-movies-foot" class="metric-foot">Enriched movie records</span>
           </article>
           <article class="metric-card">
             <div class="metric-top"><span>TMDB AVERAGE</span><span class="metric-icon">✳</span></div>
             <strong id="metric-rating" class="metric-value">—</strong>
-            <span class="metric-foot">Mean catalog vote average</span>
+            <span class="metric-foot">Mean rated-title score (votes &gt; 0)</span>
           </article>
           <article class="metric-card">
             <div class="metric-top"><span>KEYWORD LINKS</span><span class="metric-icon">⌗</span></div>
             <strong id="metric-keywords" class="metric-value">—</strong>
-            <span class="metric-foot">Movie-to-keyword associations</span>
+            <span id="metric-keywords-foot" class="metric-foot">Movie-to-keyword associations</span>
           </article>
           <article class="metric-card">
             <div class="metric-top"><span>PEOPLE IN GRAPH</span><span class="metric-icon">◎</span></div>
@@ -125,22 +134,44 @@
                   <option value="">All genres</option>
                 </select>
                 <select id="sort-select" aria-label="Sort movies">
-                  <option value="title:asc">Title A–Z</option>
-                  <option value="year:desc">Newest release</option>
-                  <option value="rating:desc">Highest rated</option>
+                  <option value="weighted:desc">Top weighted rating</option>
                   <option value="popularity:desc">Most popular</option>
+                  <option value="votes:desc">Most voted</option>
+                  <option value="year:desc">Newest release</option>
+                  <option value="rating:desc">Raw rating</option>
+                  <option value="title:asc" selected>Title A–Z</option>
                   <option value="fetched:desc">Recently fetched</option>
+                </select>
+              </div>
+              <div class="subfilter-row">
+                <label class="toggle-chip">
+                  <input id="ds-only-toggle" type="checkbox">
+                  <span>DS eligible only</span>
+                </label>
+                <select id="min-votes-filter" aria-label="Minimum vote count">
+                  <option value="0">Any votes</option>
+                  <option value="10">10+ votes</option>
+                  <option value="50">50+ votes</option>
+                  <option value="250">250+ votes</option>
+                </select>
+                <select id="signal-filter" aria-label="Filter by taste signal">
+                  <option value="">All taste states</option>
+                  <option value="liked">Liked</option>
+                  <option value="watched">Watched</option>
+                  <option value="watchlist">Watchlist</option>
+                  <option value="disliked">Disliked</option>
+                  <option value="dismissed">Dismissed</option>
                 </select>
               </div>
               <div class="table-wrap">
                 <table class="movie-table">
                   <thead>
                     <tr>
-                      <th scope="col">TITLE</th>
-                      <th scope="col">GENRES</th>
-                      <th scope="col">KEYWORDS</th>
-                      <th scope="col">RATING</th>
-                      <th scope="col">POPULARITY</th>
+                      <th scope="col" class="col-title">TITLE</th>
+                      <th scope="col" class="col-genres">GENRES</th>
+                      <th scope="col" class="col-keywords">KW</th>
+                      <th scope="col" class="col-rating">RATING</th>
+                      <th scope="col" class="col-pop">POPULARITY</th>
                     </tr>
                   </thead>
                   <tbody id="movie-rows">
@@ -169,7 +200,7 @@
                 <div class="pipeline-track" aria-label="Research workflow stages">
                   <div class="pipeline-stage stage-done">
                     <span class="stage-node">✓</span>
-                    <div><strong>ID EXPORT</strong><small>Local source file</small></div>
+                    <div><strong>ID EXPORT</strong><small>Popularity-ranked queue</small></div>
                   </div>
                   <div class="pipeline-stage" id="metadata-stage">
                     <span class="stage-node">02</span>
@@ -177,30 +208,58 @@
                   </div>
                   <div class="pipeline-stage stage-pending">
                     <span class="stage-node">03</span>
-                    <div><strong>FEATURE MODEL</strong><small>Next research step</small></div>
+                    <div><strong>FEATURE MODEL</strong><small>Embeddings &amp; graph</small></div>
                   </div>
                   <div class="pipeline-stage stage-pending">
                     <span class="stage-node">04</span>
-                    <div><strong>CLUSTER REVIEW</strong><small>Awaiting feature data</small></div>
+                    <div><strong>CLUSTER REVIEW</strong><small>Multi-view scenarios</small></div>
                   </div>
                 </div>
                 <div class="ingestion-controls">
                   <div class="ingestion-copy">
-                    <strong id="ingestion-summary">No batch running</strong>
-                    <span id="ingestion-detail">Starts a small local batch; credentials stay in Python.</span>
+                    <strong id="ingestion-summary">No extraction running</strong>
+                    <span id="ingestion-detail">Prioritize high-signal movies by popularity or run targeted batches.</span>
+                  </div>
+                  <div class="pipeline-options">
+                    <label class="option-field">
+                      <span>TARGET SCOPE</span>
+                      <select id="batch-preset" aria-label="Extraction scope">
+                        <option value="tier1">Tier 1 · Core Gold (Pop ≥ 2.0, ~20k)</option>
+                        <option value="tier2">Tier 2 · Global Cinema (Pop ≥ 1.0, ~67k)</option>
+                        <option value="batch100" selected>Pilot Batch · Top 100 un-enriched</option>
+                        <option value="batch500">Batch · Top 500 un-enriched</option>
+                        <option value="all">Full Export · All non-video IDs</option>
+                      </select>
+                    </label>
+                    <div class="option-grid-2">
+                      <label class="option-field">
+                        <span>PACING</span>
+                        <select id="rps-select" aria-label="Requests per second">
+                          <option value="5" selected>5 req/s (Safe)</option>
+                          <option value="15">15 req/s (Fast)</option>
+                          <option value="25">25 req/s (Turbo)</option>
+                        </select>
+                      </label>
+                      <label class="option-field">
+                        <span>ERROR POLICY</span>
+                        <select id="error-policy-select" aria-label="Error handling policy">
+                          <option value="continue" selected>Skip &amp; log failed</option>
+                          <option value="stop">Pause on first error</option>
+                        </select>
+                      </label>
+                    </div>
                   </div>
                   <div class="batch-actions">
-                    <label class="visually-hidden" for="batch-size">Batch size</label>
-                    <select id="batch-size">
-                      <option value="10">10 movies</option>
-                      <option value="25">25 movies</option>
-                      <option value="100">100 movies</option>
-                    </select>
-                    <button id="run-batch" class="primary-button" type="button">Enrich next batch <span>↗</span></button>
+                    <button id="run-batch" class="primary-button" type="button">Start extraction <span>↗</span></button>
+                    <button id="stop-batch" class="secondary-button" type="button" disabled>Stop extraction</button>
                   </div>
                 </div>
+                <div id="ingestion-errors" class="ingestion-errors" aria-live="polite" hidden>
+                  <strong>Recent extraction errors</strong>
+                  <ul id="ingestion-error-list"></ul>
+                </div>
               </div>
-              <p class="privacy-note"><span>●</span> Runs on localhost · 5 requests/sec · no token sent to the browser</p>
+              <p class="privacy-note"><span>●</span> Runs on localhost · popularity-prioritized · compressed raw storage · no token sent to browser</p>
             </section>
           </div>
 
@@ -214,7 +273,7 @@
                 <span id="detail-id" class="id-pill">—</span>
               </div>
               <div id="movie-detail" class="detail-body">
-                <div class="detail-empty"><span>◉</span><p>Select a catalog row to inspect normalized features and the source response.</p></div>
+                <div class="detail-empty"><span>◉</span><p>Select a catalog row to inspect normalized features, crew/cast, taste signals, and the raw TMDB response.</p></div>
               </div>
             </section>
 
@@ -277,7 +336,7 @@
 
         <footer class="footer">
           <span>CINESCOPE RECOMMENDER LAB</span>
-          <span>Local research workspace <i>·</i> Not production</span>
+          <span>Local research workspace <i>·</i> Phase 1 Foundation</span>
         </footer>
       </main>
     </div>

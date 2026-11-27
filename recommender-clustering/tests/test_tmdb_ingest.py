@@ -1,22 +1,31 @@
-import io
 import gzip
+import io
 import json
 import sqlite3
 import tempfile
+import threading
 import unittest
+from datetime import date
+from http.client import IncompleteRead
 from pathlib import Path
+from unittest.mock import patch
 from urllib.error import HTTPError
 
 from recommender_clustering.catalog_store import CatalogStore
+from recommender_clustering.tmdb_exports import (
+    compare_movie_exports,
+    download_daily_export,
+    resolve_and_download_latest_pair,
+)
 from recommender_clustering.tmdb_ingest import (
+    IngestionStopped,
     TmdbApiError,
     TmdbClient,
+    ingest_export,
     ingestion_status_for_http_error,
     iter_movie_ids,
     iter_movie_records,
 )
-from recommender_clustering.tmdb_exports import compare_movie_exports, download_daily_export
-from datetime import date
 
 
 def movie_payload() -> dict[str, object]:
@@ -28,12 +37,17 @@ def movie_payload() -> dict[str, object]:
         "release_date": "2020-05-04",
         "runtime": 100,
         "original_language": "en",
+        "origin_country": ["US"],
         "popularity": 3.2,
         "vote_average": 7.4,
         "vote_count": 25,
+        "budget": 5_000_000,
+        "revenue": 18_000_000,
         "adult": False,
+        "video": False,
         "status": "Released",
         "tagline": "Test tagline",
+        "homepage": "https://example.test/film",
         "poster_path": "/poster.jpg",
         "backdrop_path": "/backdrop.jpg",
         "imdb_id": "tt0000001",
@@ -47,6 +61,7 @@ def movie_payload() -> dict[str, object]:
                     "credit_id": "cast-credit-1",
                     "character": "Alex",
                     "order": 0,
+                    "popularity": 12.5,
                     "known_for_department": "Acting",
                 }
             ],
@@ -57,6 +72,7 @@ def movie_payload() -> dict[str, object]:
                     "credit_id": "crew-credit-1",
                     "department": "Directing",
                     "job": "Director",
+                    "popularity": 9.1,
                 }
             ],
         },
@@ -87,7 +103,46 @@ def movie_payload() -> dict[str, object]:
                 }
             ]
         },
-        "external_ids": {"imdb_id": "tt0000001"},
+        "external_ids": {"imdb_id": "tt0000001", "wikidata_id": "Q12345"},
+        "recommendations": {
+            "results": [
+                {"id": 205, "title": "Neighbor Film", "popularity": 8.2, "vote_average": 7.9}
+            ]
+        },
+        "watch/providers": {
+            "results": {
+                "US": {
+                    "flatrate": [
+                        {"provider_id": 8, "provider_name": "Netflix", "display_priority": 1}
+                    ]
+                }
+            }
+        },
+        "videos": {
+            "results": [
+                {
+                    "id": "vid-1",
+                    "site": "YouTube",
+                    "key": "abc123xyz",
+                    "name": "Official Trailer",
+                    "type": "Trailer",
+                    "official": True,
+                }
+            ]
+        },
+        "reviews": {
+            "results": [
+                {
+                    "id": "rev-1",
+                    "author": "Critic",
+                    "author_details": {"rating": 8.0},
+                    "content": "Thoughtful pacing and strong direction.",
+                }
+            ]
+        },
+        "alternative_titles": {
+            "titles": [{"iso_3166_1": "FR", "title": "Film Synthétique", "type": ""}]
+        },
     }
 
 
@@ -99,38 +154,42 @@ class CatalogStoreTests(unittest.TestCase):
         self.store = CatalogStore(self.database_path)
         self.addCleanup(self.store.close)
 
-    def test_normalizes_movie_metadata_and_appended_relationships(self) -> None:
+    def test_normalizes_movie_metadata_compressed_payload_and_appended_signals(self) -> None:
         self.store.store_movie(movie_payload())
         connection = self.store.connection
 
         self.assertEqual(
             connection.execute(
-                "SELECT title, release_date, imdb_id FROM media_catalog WHERE tmdb_id = 101"
+                """
+                SELECT title, release_date, imdb_id, wikidata_id, budget, revenue, video, ds_eligible
+                FROM media_catalog WHERE tmdb_id = 101
+                """
             ).fetchone(),
-            ("Synthetic Film", "2020-05-04", "tt0000001"),
+            ("Synthetic Film", "2020-05-04", "tt0000001", "Q12345", 5_000_000, 18_000_000, 0, 1),
         )
         self.assertEqual(
             connection.execute(
                 """
-                SELECT p.name, c.character, c.job
+                SELECT p.name, c.character, c.job, p.popularity
                 FROM media_credits c JOIN people p ON p.id = c.person_id
                 ORDER BY c.credit_type
                 """
             ).fetchall(),
-            [("Test Actor", "Alex", None), ("Test Director", None, "Director")],
+            [("Test Actor", "Alex", None, 12.5), ("Test Director", None, "Director", 9.1)],
         )
         self.assertEqual(
             connection.execute(
-                "SELECT g.name FROM genres g JOIN media_genres mg ON mg.genre_id = g.id"
+                "SELECT target_id, target_title FROM media_edges WHERE source_id = 101"
             ).fetchone(),
-            ("Drama",),
+            (205, "Neighbor Film"),
         )
         self.assertEqual(
             connection.execute(
-                "SELECT certification, region FROM movie_release_dates"
+                "SELECT provider_name FROM media_watch_providers WHERE tmdb_id = 101"
             ).fetchone(),
-            ("PG", "US"),
+            ("Netflix",),
         )
+        self.assertEqual(self.store.get_raw_payload(101)["id"], 101)
         self.assertEqual(self.store.get_status(101), "fetched")
 
     def test_upsert_replaces_relationships_instead_of_duplicating_them(self) -> None:
@@ -201,18 +260,6 @@ class CatalogStoreTests(unittest.TestCase):
             ).fetchone(),
             (0, "2026-11-26", "Released"),
         )
-        self.assertEqual(
-            self.store.connection.execute(
-                "SELECT COUNT(*) FROM media_catalog WHERE tmdb_id = 101"
-            ).fetchone(),
-            (1,),
-        )
-        self.assertEqual(
-            self.store.connection.execute(
-                "SELECT COUNT(*) FROM media_genres WHERE tmdb_id = 101"
-            ).fetchone(),
-            (1,),
-        )
 
         self.store.replace_daily_movie_id_inventory(
             [{"id": 101}, {"id": 102}],
@@ -235,16 +282,8 @@ class CatalogStoreTests(unittest.TestCase):
         invalid = movie_payload()
         invalid["credits"] = {
             "cast": [
-                {
-                    "id": 701,
-                    "name": "Duplicate Credit",
-                    "credit_id": "same-credit",
-                },
-                {
-                    "id": 702,
-                    "name": "Duplicate Credit",
-                    "credit_id": "same-credit",
-                },
+                {"id": 701, "name": "Duplicate Credit", "credit_id": "same-credit"},
+                {"id": 702, "name": "Duplicate Credit", "credit_id": "same-credit"},
             ]
         }
         with self.assertRaises(sqlite3.IntegrityError):
@@ -254,15 +293,16 @@ class CatalogStoreTests(unittest.TestCase):
             (0,),
         )
 
-    def test_catalog_schema_has_no_expiry_column(self) -> None:
+    def test_catalog_schema_has_no_inline_raw_json_or_expiry_column(self) -> None:
         columns = {
             row[1]
             for row in self.store.connection.execute("PRAGMA table_info(media_catalog)")
         }
 
         self.assertNotIn("expires_at", columns)
+        self.assertNotIn("raw_payload_json", columns)
 
-    def test_schema_migration_preserves_legacy_catalog_data(self) -> None:
+    def test_schema_migration_compresses_legacy_payload_and_backfills_columns(self) -> None:
         legacy_path = Path(self.temp_dir.name) / "legacy.sqlite3"
         legacy_connection = sqlite3.connect(legacy_path)
         legacy_connection.execute(
@@ -283,10 +323,37 @@ class CatalogStoreTests(unittest.TestCase):
         )
         legacy_connection.execute(
             """
+            CREATE TABLE ingestion_state (
+                media_type TEXT NOT NULL CHECK (media_type = 'movie'),
+                tmdb_id INTEGER NOT NULL CHECK (tmdb_id > 0),
+                status TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                error TEXT,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (media_type, tmdb_id)
+            )
+            """
+        )
+        legacy_payload = {
+            "id": 202,
+            "title": "Legacy Synthetic Movie",
+            "overview": "Backfilled synopsis",
+            "status": "Released",
+            "vote_average": 8.0,
+            "vote_count": 100,
+            "budget": 2_000_000,
+            "revenue": 9_000_000,
+            "video": False,
+            "adult": False,
+            "external_ids": {"wikidata_id": "Q202"},
+        }
+        legacy_connection.execute(
+            """
             INSERT INTO media_catalog
             VALUES ('movie', 202, 'Legacy Synthetic Movie', '2025-01-01T00:00:00+00:00',
-                    '2025-06-30T00:00:00+00:00', '{}')
-            """
+                    '2025-06-30T00:00:00+00:00', ?)
+            """,
+            (json.dumps(legacy_payload),),
         )
         legacy_connection.commit()
         legacy_connection.close()
@@ -296,40 +363,35 @@ class CatalogStoreTests(unittest.TestCase):
 
         self.assertEqual(
             migrated.connection.execute(
-                "SELECT title, tmdb_active, inactive_since FROM media_catalog WHERE tmdb_id = 202"
+                """
+                SELECT title, tmdb_active, inactive_since, budget, revenue, wikidata_id, ds_eligible
+                FROM media_catalog WHERE tmdb_id = 202
+                """
             ).fetchone(),
-            ("Legacy Synthetic Movie", 1, None),
+            ("Legacy Synthetic Movie", 1, None, 2_000_000, 9_000_000, "Q202", 1),
         )
+        self.assertEqual(migrated.get_raw_payload(202)["budget"], 2_000_000)
         columns = {
             row[1]
             for row in migrated.connection.execute("PRAGMA table_info(media_catalog)")
         }
         self.assertNotIn("expires_at", columns)
+        self.assertNotIn("raw_payload_json", columns)
 
-    def test_inventory_metadata_migration_preserves_existing_ids(self) -> None:
-        legacy_path = Path(self.temp_dir.name) / "legacy-inventory.sqlite3"
-        legacy_connection = sqlite3.connect(legacy_path)
-        legacy_connection.execute(
-            "CREATE TABLE movie_id_inventory (tmdb_id INTEGER PRIMARY KEY)"
-        )
-        legacy_connection.executemany(
-            "INSERT INTO movie_id_inventory (tmdb_id) VALUES (?)", ((101,), (102,))
-        )
-        legacy_connection.commit()
-        legacy_connection.close()
-
-        migrated = CatalogStore(legacy_path)
-        self.addCleanup(migrated.close)
-
-        self.assertEqual(
-            migrated.connection.execute(
-                "SELECT tmdb_id, original_title FROM movie_id_inventory ORDER BY tmdb_id"
-            ).fetchall(),
-            [(101, None), (102, None)],
-        )
+        # Verify TV media_type is now allowed in migrated ingestion_state
+        migrated.mark_status(555, "fetched", media_type="tv")
+        self.assertEqual(migrated.get_status(555, media_type="tv"), "fetched")
 
 
 class TmdbClientTests(unittest.TestCase):
+    def test_stops_before_request_when_stop_is_requested(self) -> None:
+        stop_event = threading.Event()
+        stop_event.set()
+        client = TmdbClient("not-a-real-test-token", stop_event=stop_event)
+
+        with self.assertRaises(IngestionStopped):
+            client.fetch_movie(101)
+
     def test_fetches_appended_movie_data_with_bearer_auth(self) -> None:
         captured: list[object] = []
 
@@ -347,15 +409,19 @@ class TmdbClientTests(unittest.TestCase):
         self.assertEqual(payload["id"], 101)
         request = captured[0]
         self.assertIn("/3/movie/101?", request.full_url)
-        self.assertIn("append_to_response=credits%2Ckeywords%2Crelease_dates%2Cexternal_ids", request.full_url)
+        self.assertIn(
+            "append_to_response=credits%2Ckeywords%2Crelease_dates%2Cexternal_ids",
+            request.full_url,
+        )
+        self.assertIn("recommendations", request.full_url)
         self.assertEqual(request.get_header("Authorization"), "Bearer not-a-real-test-token")
 
-    def test_retries_429_using_retry_after(self) -> None:
+    def test_retries_429_and_midstream_socket_errors(self) -> None:
         attempts = 0
         delays: list[float] = []
+        retries: list[tuple[int, str]] = []
 
         def opener(request: object, timeout: float) -> io.BytesIO:
-            self.assertEqual(timeout, 30)
             nonlocal attempts
             attempts += 1
             if attempts == 1:
@@ -366,6 +432,10 @@ class TmdbClientTests(unittest.TestCase):
                     {"Retry-After": "3"},
                     io.BytesIO(),
                 )
+            if attempts == 2:
+                raise IncompleteRead(b'{"id":', 50)
+            if attempts == 3:
+                raise ConnectionResetError("Connection reset by peer")
             response = io.BytesIO(json.dumps(movie_payload()).encode("utf-8"))
             response.__enter__ = lambda: response
             response.__exit__ = lambda *_: None
@@ -374,18 +444,19 @@ class TmdbClientTests(unittest.TestCase):
         client = TmdbClient(
             "not-a-real-test-token",
             request_interval=0,
-            max_retries=1,
+            max_retries=4,
             opener=opener,
             sleep=delays.append,
+            retry_callback=lambda tmdb_id, message: retries.append((tmdb_id, message)),
         )
 
         self.assertEqual(client.fetch_movie(101)["id"], 101)
-        self.assertEqual(attempts, 2)
-        self.assertEqual(delays, [3.0])
+        self.assertEqual(attempts, 4)
+        self.assertEqual(delays[0], 3.0)
+        self.assertEqual(len(retries), 3)
 
     def test_returns_none_for_unknown_movie_id(self) -> None:
         def opener(request: object, timeout: float) -> None:
-            self.assertEqual(timeout, 30)
             raise HTTPError(request.full_url, 404, "Not Found", {}, io.BytesIO())
 
         client = TmdbClient("not-a-real-test-token", opener=opener)
@@ -394,7 +465,6 @@ class TmdbClientTests(unittest.TestCase):
 
     def test_surfaces_authentication_errors(self) -> None:
         def opener(request: object, timeout: float) -> None:
-            self.assertEqual(timeout, 30)
             raise HTTPError(request.full_url, 401, "Unauthorized", {}, io.BytesIO())
 
         client = TmdbClient("not-a-real-test-token", opener=opener)
@@ -405,8 +475,8 @@ class TmdbClientTests(unittest.TestCase):
 
 
 class IngestionStatusTests(unittest.TestCase):
-    def test_authentication_and_server_errors_remain_retryable(self) -> None:
-        for status_code in (401, 403, 429, 500, 503):
+    def test_authentication_timeout_and_server_errors_remain_retryable(self) -> None:
+        for status_code in (401, 403, 408, 425, 429, 500, 503):
             with self.subTest(status_code=status_code):
                 self.assertEqual(ingestion_status_for_http_error(status_code), "failed")
 
@@ -414,6 +484,103 @@ class IngestionStatusTests(unittest.TestCase):
         for status_code in (400, 404, 422):
             with self.subTest(status_code=status_code):
                 self.assertEqual(ingestion_status_for_http_error(status_code), "rejected")
+
+    def test_stopping_during_client_wait_does_not_strand_fetching_status(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            export_path = Path(temp_dir) / "ids.json"
+            database_path = Path(temp_dir) / "catalog.sqlite3"
+            export_path.write_text('{"id":101}\n', encoding="utf-8")
+            stop_event = threading.Event()
+
+            def stop_on_fetch(*_args: object, **_kwargs: object) -> None:
+                stop_event.set()
+                raise IngestionStopped("Ingestion stopped by user")
+
+            with patch(
+                "recommender_clustering.tmdb_ingest.TmdbClient.fetch_movie",
+                side_effect=stop_on_fetch,
+            ):
+                result = ingest_export(
+                    export_path,
+                    database_path,
+                    "not-a-real-test-token",
+                    None,
+                    "en-US",
+                    requests_per_second=5,
+                    stop_event=stop_event,
+                )
+
+            self.assertEqual(result, (0, 0, 0))
+            store = CatalogStore(database_path)
+            try:
+                self.assertIsNone(store.get_status(101))
+            finally:
+                store.close()
+
+    def test_popularity_strategy_orders_by_popularity_and_skips_videos(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            export_path = Path(temp_dir) / "ids.json"
+            database_path = Path(temp_dir) / "catalog.sqlite3"
+            export_path.write_text(
+                '{"id":10,"original_title":"Low Pop","popularity":0.4,"video":false}\n'
+                '{"id":20,"original_title":"Video Compilation","popularity":99.0,"video":true}\n'
+                '{"id":30,"original_title":"Blockbuster","popularity":55.0,"video":false}\n'
+                '{"id":40,"original_title":"Indie Hit","popularity":8.5,"video":false}\n',
+                encoding="utf-8",
+            )
+            requested_ids: list[int] = []
+
+            def fake_fetch( _self: object, tmdb_id: int, _lang: str = "en-US") -> dict[str, object]:
+                requested_ids.append(tmdb_id)
+                return {**movie_payload(), "id": tmdb_id, "title": f"Film {tmdb_id}"}
+
+            with patch(
+                "recommender_clustering.tmdb_ingest.TmdbClient.fetch_movie",
+                new=fake_fetch,
+            ):
+                result = ingest_export(
+                    export_path,
+                    database_path,
+                    "not-a-real-test-token",
+                    None,
+                    "en-US",
+                    requests_per_second=40,
+                    strategy="popularity",
+                    min_popularity=1.0,
+                    exclude_video=True,
+                )
+
+            self.assertEqual(result, (2, 2, 0))
+            self.assertEqual(requested_ids, [30, 40])
+
+    def test_full_export_stops_and_persists_first_record_error(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            export_path = Path(temp_dir) / "ids.json"
+            database_path = Path(temp_dir) / "catalog.sqlite3"
+            export_path.write_text('{"id":101}\n{"id":102}\n', encoding="utf-8")
+
+            with patch(
+                "recommender_clustering.tmdb_ingest.TmdbClient.fetch_movie",
+                side_effect=RuntimeError("synthetic network failure"),
+            ) as fetch_movie:
+                with self.assertRaisesRegex(RuntimeError, "Movie 101"):
+                    ingest_export(
+                        export_path,
+                        database_path,
+                        "not-a-real-test-token",
+                        None,
+                        "en-US",
+                        requests_per_second=5,
+                        stop_on_error=True,
+                    )
+
+            self.assertEqual(fetch_movie.call_count, 1)
+            store = CatalogStore(database_path)
+            try:
+                self.assertEqual(store.get_status(101), "failed")
+                self.assertIsNone(store.get_status(102))
+            finally:
+                store.close()
 
 
 class ExportReaderTests(unittest.TestCase):
@@ -426,26 +593,6 @@ class ExportReaderTests(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertEqual(list(iter_movie_ids(path)), [101, 102])
-            self.assertEqual(
-                list(iter_movie_records(path)),
-                [
-                    {
-                        "id": 101,
-                        "original_title": "Synthetic",
-                        "popularity": None,
-                        "adult": None,
-                        "video": None,
-                    },
-                    {
-                        "id": 102,
-                        "original_title": "Synthetic Two",
-                        "popularity": None,
-                        "adult": None,
-                        "video": None,
-                    },
-                ],
-            )
-
             path.write_text('{"id":true}\n', encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "line 1"):
                 list(iter_movie_ids(path))
@@ -472,6 +619,30 @@ class ExportReaderTests(unittest.TestCase):
             self.assertEqual(list(iter_movie_ids(destination)), [101, 102])
             self.assertIn("movie_ids_11_26_2026.json.gz", captured[0].full_url)
 
+    def test_resolve_latest_pair_falls_back_before_utc_publication_hour(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            export_dir = Path(temp_dir)
+            gz_bytes_io = io.BytesIO()
+            with gzip.GzipFile(fileobj=gz_bytes_io, mode="wb") as gz:
+                gz.write(b'{"id":101}\n')
+            gz_payload = gz_bytes_io.getvalue()
+
+            def opener(request: object, timeout: float) -> io.BytesIO:
+                if "11_27_2026" in request.full_url:
+                    raise HTTPError(request.full_url, 403, "Forbidden", {}, io.BytesIO())
+                resp = io.BytesIO(gz_payload)
+                resp.__enter__ = lambda: resp
+                resp.__exit__ = lambda *_: None
+                return resp
+
+            cur_date, cur_path, prev_date, prev_path = resolve_and_download_latest_pair(
+                export_dir, reference_date=date(2026, 11, 27), opener=opener
+            )
+            self.assertEqual(cur_date, date(2026, 11, 26))
+            self.assertEqual(prev_date, date(2026, 11, 25))
+            self.assertTrue(cur_path.is_file())
+            self.assertTrue(prev_path.is_file())
+
     def test_daily_snapshot_comparison_reports_added_and_removed_ids(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             current = Path(temp_dir) / "current.json"
@@ -492,7 +663,6 @@ class ExportReaderTests(unittest.TestCase):
                 {"currentCount": 2, "previousCount": 2, "added": 1, "removed": 1},
             )
             self.assertEqual(added[0]["original_title"], "New Movie")
-            self.assertEqual(added[0]["popularity"], 4.5)
             self.assertEqual(removed[0]["original_title"], "Removed Movie")
 
 

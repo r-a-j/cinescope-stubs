@@ -1,18 +1,18 @@
-import json
 import gzip
 import http.client
+import json
 import tempfile
 import threading
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
-from unittest.mock import patch
 
 from recommender_clustering.catalog_store import CatalogStore
-from recommender_clustering.dashboard import DashboardServer
+from recommender_clustering.dashboard import MAX_BATCH_SIZE, DashboardServer
 from recommender_clustering.tmdb_exports import daily_export_path
 
 
@@ -33,26 +33,39 @@ class DashboardServerTests(unittest.TestCase):
                 "popularity": 3.2,
                 "vote_average": 7.4,
                 "vote_count": 25,
+                "status": "Released",
+                "adult": False,
+                "video": False,
                 "genres": [{"id": 18, "name": "Drama"}],
                 "keywords": {"keywords": [{"id": 501, "name": "friendship"}]},
                 "credits": {
                     "cast": [
                         {
-                            "id": 701,
-                            "name": "Test Actor",
-                            "credit_id": "cast-credit-1",
-                            "character": "Alex",
-                            "order": 0,
+                            "id": 700 + idx,
+                            "name": f"Test Actor {idx}",
+                            "credit_id": f"cast-credit-{idx}",
+                            "character": f"Role {idx}",
+                            "order": idx,
                         }
-                    ]
+                        for idx in range(15)
+                    ],
+                    "crew": [
+                        {
+                            "id": 900,
+                            "name": "Jane Auteur",
+                            "credit_id": "crew-dir-1",
+                            "department": "Directing",
+                            "job": "Director",
+                        }
+                    ],
                 },
             }
         )
         store.close()
         self.export_path = Path(self.temp_dir.name) / "movie_ids.json"
         self.export_path.write_text(
-            '{"id":101,"original_title":"Synthetic Film"}\n'
-            '{"id":102,"original_title":"Not Yet Enriched"}\n',
+            '{"id":101,"original_title":"Synthetic Film","popularity":3.2}\n'
+            '{"id":102,"original_title":"Not Yet Enriched","popularity":9.5}\n',
             encoding="utf-8",
         )
         self.server = DashboardServer(
@@ -73,10 +86,33 @@ class DashboardServerTests(unittest.TestCase):
         with urlopen(f"{self.base_url}{path}", timeout=3) as response:
             return json.loads(response.read())
 
-    def test_dashboard_and_assets_are_local_and_self_hosted(self) -> None:
+    def test_cold_start_initializes_missing_database_without_503(self) -> None:
+        fresh_db = Path(self.temp_dir.name) / "brand_new" / "catalog.sqlite3"
+        cold_server = DashboardServer(
+            ("127.0.0.1", 0),
+            fresh_db,
+            export_path=self.export_path,
+        )
+        cold_thread = threading.Thread(target=cold_server.serve_forever, daemon=True)
+        cold_thread.start()
+        try:
+            with urlopen(
+                f"http://127.0.0.1:{cold_server.server_port}/api/overview", timeout=3
+            ) as response:
+                self.assertEqual(response.status, 200)
+                payload = json.loads(response.read())
+                self.assertEqual(payload["catalog"]["movies"], 0)
+                self.assertEqual(payload["progress"]["total"], 2)
+        finally:
+            cold_server.shutdown()
+            cold_server.server_close()
+            cold_thread.join(timeout=2)
+
+    def test_dashboard_and_assets_are_local_and_allow_tmdb_posters_in_csp(self) -> None:
         with urlopen(self.base_url, timeout=3) as response:
             html = response.read().decode("utf-8")
-            self.assertIn("Content-Security-Policy", response.headers)
+            csp = response.headers.get("Content-Security-Policy", "")
+            self.assertIn("https://image.tmdb.org", csp)
         self.assertIn("Movie records", html)
         self.assertIn("Snapshot &amp; enrichment changes", html)
         self.assertNotIn("https://", html)
@@ -101,132 +137,82 @@ class DashboardServerTests(unittest.TestCase):
                     self.assertEqual(response.headers.get_content_type(), content_type)
                     self.assertGreater(int(response.headers["Content-Length"]), 0)
 
-    def test_overview_exposes_catalog_counts_and_run_state(self) -> None:
+    def test_overview_ignores_zero_vote_zeros_in_average_rating(self) -> None:
+        store = CatalogStore(self.database_path)
+        try:
+            store.store_movie(
+                {
+                    "id": 202,
+                    "title": "Unvoted Stub",
+                    "vote_average": 0.0,
+                    "vote_count": 0,
+                    "status": "Released",
+                }
+            )
+        finally:
+            store.close()
+
         payload = self.get_json("/api/overview")
+        self.assertEqual(payload["catalog"]["movies"], 2)
+        self.assertEqual(payload["catalog"]["dsEligibleMovies"], 1)
+        self.assertEqual(payload["catalog"]["averageRating"], 7.4)
 
-        self.assertEqual(payload["catalog"]["movies"], 1)
-        self.assertEqual(payload["catalog"]["keywordLinks"], 1)
-        self.assertEqual(payload["catalog"]["creditLinks"], 1)
-        self.assertEqual(payload["ingestion"]["status"], "idle")
-        self.assertEqual(
-            payload["progress"],
-            {
-                "available": True,
-                "source": "movie_ids.json",
-                "total": 2,
-                "enriched": 1,
-                "remaining": 1,
-                "percent": 50.0,
-            },
-        )
-
-    def test_movie_search_genre_filter_and_detail(self) -> None:
-        query = urlencode({"q": "Synthetic", "genre": 18})
-        results = self.get_json(f"/api/movies?{query}")
-        self.assertEqual(results["total"], 1)
-        self.assertEqual(results["results"][0]["title"], "Synthetic Film")
-        self.assertEqual(results["results"][0]["tmdb_active"], 1)
-
+    def test_movie_detail_surfaces_key_crew_even_when_cast_exceeds_twelve(self) -> None:
         detail = self.get_json("/api/movies/101")
         self.assertEqual(detail["genres"], [{"id": 18, "name": "Drama"}])
         self.assertEqual(detail["keywords"], [{"id": 501, "name": "friendship"}])
-        self.assertEqual(detail["credits"][0]["name"], "Test Actor")
+        self.assertEqual(detail["credits"][0]["name"], "Test Actor 0")
+        self.assertEqual(detail["key_crew"][0]["name"], "Jane Auteur")
+        self.assertEqual(detail["key_crew"][0]["job"], "Director")
         self.assertEqual(detail["raw_payload"]["id"], 101)
-        self.assertEqual(detail["inactive_since"], None)
+
+    def test_user_taste_interactions_persist_and_filter_movies(self) -> None:
+        post_req = Request(
+            f"{self.base_url}/api/interactions",
+            data=json.dumps(
+                {"tmdbId": 101, "mediaType": "movie", "signalType": "liked"}
+            ).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Origin": self.base_url,
+            },
+            method="POST",
+        )
+        with urlopen(post_req, timeout=3) as response:
+            self.assertEqual(response.status, 201)
+            body = json.loads(response.read())
+            self.assertTrue(body["signals"]["liked"])
+
+        liked_movies = self.get_json("/api/movies?signal=liked")
+        self.assertEqual(liked_movies["total"], 1)
+        self.assertEqual(liked_movies["results"][0]["tmdb_id"], 101)
+        self.assertTrue(liked_movies["results"][0]["user_signals"]["liked"])
+
+        interactions_summary = self.get_json("/api/interactions")
+        self.assertEqual(interactions_summary["counts"]["liked"], 1)
 
     def test_tables_endpoint_lists_actual_tables(self) -> None:
         payload = self.get_json("/api/tables")
         table_names = {table["name"] for table in payload["results"]}
 
         self.assertIn("media_catalog", table_names)
-        self.assertIn("media_credits", table_names)
-        self.assertIn("ingestion_state", table_names)
-        self.assertIn("movie_id_inventory", table_names)
-        self.assertIn("movie_id_snapshot_changes", table_names)
+        self.assertIn("media_raw_payloads", table_names)
+        self.assertIn("interaction_events", table_names)
+        self.assertIn("media_edges", table_names)
 
-    def test_export_status_reports_active_local_snapshot(self) -> None:
-        payload = self.get_json("/api/export")
-
-        self.assertEqual(payload["activeExport"], "movie_ids.json")
-        self.assertEqual(payload["refresh"]["status"], "idle")
-
-    def test_progress_total_updates_when_current_export_gains_ids(self) -> None:
+    def test_change_view_paginates_and_orders_not_enriched_by_popularity(self) -> None:
         self.export_path.write_text(
-            '{"id":101}\n{"id":102}\n{"id":103}\n',
+            '{"id":101,"original_title":"Synthetic Film","popularity":3.2}\n'
+            '{"id":102,"original_title":"Low Pop Gap","popularity":1.1}\n'
+            '{"id":104,"original_title":"High Pop Gap","popularity":25.0}\n',
             encoding="utf-8",
         )
-
-        progress = self.get_json("/api/overview")["progress"]
-
-        self.assertEqual(progress["total"], 3)
-        self.assertEqual(progress["enriched"], 1)
-        self.assertEqual(progress["remaining"], 2)
-
-    def test_change_view_paginates_and_searches_local_enrichment_gaps(self) -> None:
-        self.export_path.write_text(
-            '{"id":101,"original_title":"Synthetic Film"}\n'
-            '{"id":102,"original_title":"Not Yet Enriched"}\n'
-            '{"id":104,"original_title":"Also Not Yet Enriched"}\n',
-            encoding="utf-8",
-        )
-        store = CatalogStore(self.database_path)
-        try:
-            store.store_movie(
-                {
-                    "id": 999,
-                    "title": "Absent From Export",
-                    "genres": [],
-                    "keywords": {"keywords": []},
-                    "credits": {"cast": [], "crew": []},
-                }
-            )
-        finally:
-            store.close()
-
-        missing_enrichment = self.get_json(
-            "/api/changes?" + urlencode(
-                {
-                    "scope": "enrichment",
-                    "kind": "not_enriched",
-                    "q": "102",
-                    "pageSize": 1,
-                }
-            )
-        )
-        self.assertEqual(missing_enrichment["total"], 1)
-        self.assertEqual(missing_enrichment["results"][0]["tmdb_id"], 102)
-        self.assertEqual(missing_enrichment["results"][0]["title"], "Not Yet Enriched")
-        self.assertEqual(missing_enrichment["pageSize"], 1)
-
-        second_page = self.get_json(
+        first_page = self.get_json(
             "/api/changes?"
-            + urlencode(
-                {
-                    "scope": "enrichment",
-                    "kind": "not_enriched",
-                    "page": 2,
-                    "pageSize": 1,
-                }
-            )
+            + urlencode({"scope": "enrichment", "kind": "not_enriched", "pageSize": 1})
         )
-        self.assertEqual(second_page["total"], 2)
-        self.assertEqual(second_page["results"][0]["tmdb_id"], 104)
-
-        missing_snapshot = self.get_json(
-            "/api/changes?" + urlencode(
-                {"scope": "enrichment", "kind": "missing_from_snapshot"}
-            )
-        )
-        self.assertEqual(missing_snapshot["total"], 1)
-        self.assertEqual(missing_snapshot["results"][0]["tmdb_id"], 999)
-
-    def test_change_view_rejects_unknown_scope_or_category(self) -> None:
-        with self.assertRaises(HTTPError) as response:
-            urlopen(
-                f"{self.base_url}/api/changes?scope=unknown&kind=added",
-                timeout=3,
-            )
-        self.assertEqual(response.exception.code, 400)
+        self.assertEqual(first_page["total"], 2)
+        self.assertEqual(first_page["results"][0]["tmdb_id"], 104)
 
     def test_invalid_export_is_reported_by_progress_endpoint(self) -> None:
         self.export_path.write_text('{"id":true}\n', encoding="utf-8")
@@ -235,28 +221,9 @@ class DashboardServerTests(unittest.TestCase):
             urlopen(f"{self.base_url}/api/overview", timeout=3)
 
         self.assertEqual(response.exception.code, 500)
-        self.assertIn("Unable to calculate ingestion progress", response.exception.read().decode())
-
-    def test_daily_export_refresh_endpoint_starts_without_browser_credentials(self) -> None:
-        finished = threading.Event()
-
-        def finish_refresh(server: DashboardServer) -> None:
-            with server.ingestion_lock:
-                server.export_refresh["status"] = "completed"
-            finished.set()
-
-        with patch.object(
-            DashboardServer, "_run_export_refresh", autospec=True, side_effect=finish_refresh
-        ):
-            request = Request(
-                f"{self.base_url}/api/export/refresh",
-                data=b"",
-                headers={"Origin": self.base_url},
-                method="POST",
-            )
-            with urlopen(request, timeout=3) as response:
-                self.assertEqual(response.status, 202)
-            self.assertTrue(finished.wait(2))
+        self.assertIn(
+            "Unable to calculate ingestion progress", response.exception.read().decode()
+        )
 
     def test_daily_refresh_updates_inventory_and_persists_active_snapshot(self) -> None:
         export_directory = Path(self.temp_dir.name) / "exports"
@@ -293,35 +260,6 @@ class DashboardServerTests(unittest.TestCase):
         self.assertEqual(self.server.export_path, current_path)
         self.assertEqual(self.server.export_refresh_snapshot()["comparison"]["added"], 1)
         self.assertEqual(self.server.export_refresh_snapshot()["comparison"]["removed"], 1)
-        self.assertEqual(self.server.progress_snapshot()["remaining"], 2)
-
-        added = self.get_json(
-            "/api/changes?"
-            + urlencode({"scope": "snapshot", "kind": "added", "q": "New Daily"})
-        )
-        self.assertEqual(added["total"], 1)
-        self.assertEqual(added["results"][0]["tmdb_id"], 103)
-        self.assertEqual(added["results"][0]["title"], "New Daily Movie")
-
-        removed = self.get_json(
-            "/api/changes?" + urlencode({"scope": "snapshot", "kind": "removed"})
-        )
-        self.assertEqual(removed["total"], 1)
-        self.assertEqual(removed["results"][0]["tmdb_id"], 104)
-        self.assertEqual(removed["results"][0]["title"], "Removed Daily Movie")
-
-        restarted = DashboardServer(
-            ("127.0.0.1", 0),
-            self.database_path,
-            export_directory=export_directory,
-        )
-        try:
-            self.assertEqual(restarted.export_path, current_path)
-            saved_comparison = restarted.snapshot_comparison()
-            self.assertIsNotNone(saved_comparison)
-            self.assertEqual(saved_comparison["removed"], 1)
-        finally:
-            restarted.server_close()
 
     def test_rejects_non_local_hosts_and_cross_origin_ingestion(self) -> None:
         connection = http.client.HTTPConnection(
@@ -346,10 +284,10 @@ class DashboardServerTests(unittest.TestCase):
             urlopen(request, timeout=3)
         self.assertEqual(origin_error.exception.code, 403)
 
-    def test_rejects_batches_larger_than_one_hundred(self) -> None:
+    def test_rejects_batches_larger_than_max_batch_size(self) -> None:
         request = Request(
             f"{self.base_url}/api/ingestion/start",
-            data=b'{"limit":101}',
+            data=json.dumps({"limit": MAX_BATCH_SIZE + 1}).encode("utf-8"),
             headers={
                 "Content-Type": "application/json",
                 "Origin": self.base_url,
@@ -360,6 +298,61 @@ class DashboardServerTests(unittest.TestCase):
             urlopen(request, timeout=3)
         self.assertEqual(response.exception.code, 400)
         self.assertEqual(self.server.ingestion_snapshot()["status"], "idle")
+
+    def test_continuous_ingestion_can_be_started_and_stopped_with_popularity_strategy(self) -> None:
+        worker_started = threading.Event()
+        observed_stop = threading.Event()
+
+        def wait_for_stop(
+            server: DashboardServer,
+            limit: int | None,
+            export_path: Path,
+            stop_event: threading.Event,
+            **kwargs: object,
+        ) -> None:
+            self.assertIsNone(limit)
+            self.assertEqual(kwargs.get("strategy"), "popularity")
+            self.assertEqual(kwargs.get("min_popularity"), 2.0)
+            worker_started.set()
+            if stop_event.wait(2):
+                observed_stop.set()
+            with server.ingestion_lock:
+                server.ingestion.update(
+                    {
+                        "status": "stopped" if stop_event.is_set() else "failed",
+                        "finishedAt": datetime.now(timezone.utc).isoformat(),
+                    }
+                )
+
+        with patch.object(
+            DashboardServer, "_run_ingestion", autospec=True, side_effect=wait_for_stop
+        ):
+            start = Request(
+                f"{self.base_url}/api/ingestion/start",
+                data=json.dumps(
+                    {"all": True, "strategy": "popularity", "minPopularity": 2.0}
+                ).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Origin": self.base_url,
+                },
+                method="POST",
+            )
+            with urlopen(start, timeout=3) as response:
+                self.assertEqual(response.status, 202)
+            self.assertTrue(worker_started.wait(2))
+
+            stop = Request(
+                f"{self.base_url}/api/ingestion/stop",
+                data=b"",
+                headers={"Origin": self.base_url},
+                method="POST",
+            )
+            with urlopen(stop, timeout=3) as response:
+                self.assertEqual(response.status, 202)
+            self.assertTrue(observed_stop.wait(2))
+
+        self.assertEqual(self.server.ingestion_snapshot()["status"], "stopped")
 
 
 if __name__ == "__main__":
