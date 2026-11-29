@@ -5,6 +5,7 @@ This repository contains various application stubs for the larger Cinescope proj
 ## Projects
 
 - **[feed-runner](./feed-runner/README.md)**: Angular-based runner application stub.
+- **[recommender-clustering](./recommender-clustering/README.md)**: Local CineScope and TMDB catalog, clustering, and recommendation research workspace.
 
 ## Development
 

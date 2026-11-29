@@ -28,6 +28,7 @@ class SignalType(str, Enum):
     LIKED = "liked"
     DISLIKED = "disliked"
     DISMISSED = "dismissed"
+    DROPPED = "dropped"
 
 
 def compute_weighted_rating(
@@ -59,11 +60,14 @@ def evaluate_ds_eligibility(
     overview: str | None,
     vote_count: int | None,
     min_votes: int = 3,
+    tv_type: str | None = None,
 ) -> bool:
     """Determine whether a catalog record has clean, sufficient signal for DS/clustering."""
     if bool(adult) or bool(video):
         return False
-    if status not in {"Released", "Ended", "Returning Series"}:
+    if status not in {"Released", "Ended", "Returning Series", "Canceled"}:
+        return False
+    if tv_type in {"Talk Show", "News", "Reality"}:
         return False
     if not isinstance(overview, str) or not overview.strip():
         return False
@@ -180,10 +184,15 @@ class InteractionEvent:
     event_id: UUID = field(default_factory=uuid4)
     user_id: str = "local"
     note: str | None = None
+    rating: float | None = None
+    rewatch_count: int | None = None
+    acquisition_source: str | None = None
+    source_context_json: str | None = None
+    source_key: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.key, MediaKey):
-            raise ValueError("key must be a MediaKey")
+            raise ValueError("key must be a MediaType MediaKey")
         if not isinstance(self.signal_type, SignalType):
             raise ValueError("signal_type must be a SignalType")
         if not isinstance(self.event_id, UUID):
@@ -192,4 +201,17 @@ class InteractionEvent:
             raise ValueError("user_id must be a non-empty string")
         if self.note is not None and not isinstance(self.note, str):
             raise ValueError("note must be a string or None")
+        if self.rating is not None and (
+            isinstance(self.rating, bool)
+            or not isinstance(self.rating, (int, float))
+            or not math.isfinite(self.rating)
+            or not 0.0 <= float(self.rating) <= 10.0
+        ):
+            raise ValueError("rating must be a number between 0 and 10 or None")
+        if self.rewatch_count is not None and (
+            isinstance(self.rewatch_count, bool)
+            or not isinstance(self.rewatch_count, int)
+            or self.rewatch_count < 0
+        ):
+            raise ValueError("rewatch_count must be a non-negative integer or None")
         _require_aware_datetime(self.occurred_at, "occurred_at")

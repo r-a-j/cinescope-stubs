@@ -20,8 +20,12 @@
         <div class="sidebar-label">WORKSPACE</div>
         <nav class="side-nav" aria-label="Workspace sections">
           <a class="nav-link active" href="#overview" data-section="overview"><span class="nav-icon">◫</span>Overview</a>
-          <a class="nav-link" href="#catalog" data-section="catalog"><span class="nav-icon">▤</span>Movie catalog</a>
-          <a class="nav-link" href="#pipeline" data-section="pipeline"><span class="nav-icon">⟳</span>Ingestion</a>
+          <a class="nav-link" href="#catalog" data-section="catalog"><span class="nav-icon">▤</span>Movie &amp; TV catalog</a>
+          <a class="nav-link" href="#user-lab" data-section="user-lab"><span class="nav-icon">♥</span>CineScope user</a>
+          <a class="nav-link" href="#clusters" data-section="clusters"><span class="nav-icon">✦</span>Cluster galaxy</a>
+          <a class="nav-link" href="#recommender" data-section="recommender"><span class="nav-icon">◎</span>Recommender lab</a>
+          <a class="nav-link" href="#pipeline" data-section="pipeline"><span class="nav-icon">⟳</span>Ingestion &amp; exports</a>
+          <a class="nav-link" href="#run-logs" data-section="run-logs"><span class="nav-icon">≡</span>Run logs</a>
           <a class="nav-link" href="#tables" data-section="tables"><span class="nav-icon">▦</span>Data tables</a>
         </nav>
         <div class="sidebar-bottom">
@@ -29,24 +33,28 @@
             <span class="local-indicator"></span>
             <div><strong>LOCAL WORKSPACE</strong><small>Data stays on this machine</small></div>
           </div>
-          <p class="sidebar-foot">Research build <span>·</span> 0.2</p>
+          <p class="sidebar-foot">Research build <span>·</span> 0.3 · Phase 2</p>
         </div>
       </aside>
 
       <main class="main-content">
+        <div id="top-loader" class="top-loader" role="progressbar" aria-label="Loading workspace data" hidden>
+          <div class="top-loader-bar"></div>
+        </div>
         <header class="topbar">
-          <div class="breadcrumb">RESEARCH <span>/</span> CATALOG &amp; TASTE ENGINE</div>
+          <div class="breadcrumb">RESEARCH <span>/</span> MULTI-ENTITY CATALOG, CLUSTERING &amp; TASTE ENGINE</div>
           <div class="topbar-actions">
-            <span class="connection-pill"><span class="live-dot"></span>LOCAL DATABASE</span>
+            <span id="global-busy-pill" class="busy-pill" hidden><span class="mini-spinner" aria-hidden="true"></span><span id="global-busy-text">Loading…</span></span>
+            <span class="connection-pill"><span class="live-dot"></span>LOCAL SQLITE + UMAP</span>
             <button id="refresh-button" class="icon-button" type="button" aria-label="Refresh dashboard" title="Refresh dashboard">↻</button>
           </div>
         </header>
 
         <section id="overview" class="page-heading">
           <div>
-            <div class="eyebrow"><span class="eyebrow-line"></span>PHASE 1 · DATA FOUNDATION</div>
-            <h1>Recommendation Engine,<br><em>Catalog &amp; Taste Lab.</em></h1>
-            <p class="heading-copy">Curate high-signal TMDB metadata, inspect normalized features, and capture local taste signals for clustering.</p>
+            <div class="eyebrow"><span class="eyebrow-line"></span>PHASE 2 · CLUSTERING &amp; PERSONALIZATION</div>
+            <h1>Recommendation Engine,<br><em>Catalog, Clusters &amp; Taste Lab.</em></h1>
+            <p class="heading-copy">Ingest all 7 TMDB exports plus CineScope user backups, map Movies &amp; TV into UMAP/HDBSCAN micro-clusters, and test multi-island recommendations.</p>
           </div>
           <div class="database-chip">
             <span class="chip-label">ACTIVE DATABASE</span>
@@ -64,23 +72,88 @@
                 <div class="eyebrow">CATALOG COVERAGE</div>
                 <h2 id="progress-heading">TMDB enrichment progress</h2>
               </div>
-              <strong id="progress-percent" class="progress-percent">0%</strong>
-            </div>
-            <div class="progress-monitor-row">
-              <progress id="catalog-progress-bar" max="100" value="0" aria-label="Enriched movie IDs"></progress>
-              <div id="ingestion-activity" class="progress-activity" role="status" aria-live="polite" hidden>
-                <span class="progress-spinner" aria-hidden="true"></span>
-                <span class="progress-activity-copy">
-                  <strong id="ingestion-activity-label">EXTRACTION IN PROGRESS</strong>
-                  <small id="ingestion-activity-detail"></small>
-                </span>
+              <div class="progress-header-right">
+                <div id="ingestion-activity" class="progress-activity" role="status" aria-live="polite" hidden>
+                  <span class="progress-spinner" aria-hidden="true"></span>
+                  <span class="progress-activity-copy">
+                    <strong id="ingestion-activity-label">EXTRACTION IN PROGRESS</strong>
+                    <small id="ingestion-activity-detail"></small>
+                  </span>
+                  <button id="banner-stop-btn" class="secondary-button mini-btn banner-stop-btn" type="button" title="Safely stop extraction after current request">Stop</button>
+                </div>
+                <div class="progress-overall-stat">
+                  <span class="progress-overall-label">OVERALL</span>
+                  <strong id="progress-percent" class="progress-percent">0%</strong>
+                </div>
               </div>
             </div>
-            <div class="progress-counts">
-              <strong id="progress-completed">— enriched / — total</strong>
-              <span id="progress-remaining">— remaining</span>
+
+            <div class="progress-tracks">
+              <div id="progress-track-combined" class="progress-track progress-track-combined">
+                <div class="progress-track-head">
+                  <span class="progress-track-title">
+                    <strong>ALL TV &amp; MOVIES</strong>
+                    <span class="track-live-pill" hidden>ACTIVE</span>
+                  </span>
+                  <span id="progress-combined-percent" class="progress-track-pct">0%</span>
+                </div>
+                <progress id="catalog-progress-bar" class="track-bar track-bar-combined" max="100" value="0" aria-label="Combined TV and Movie enrichment progress"></progress>
+                <div class="progress-counts">
+                  <strong id="progress-completed">— enriched / — total IDs</strong>
+                  <span id="progress-remaining">— remaining</span>
+                </div>
+              </div>
+
+              <div class="progress-tracks-split">
+                <div id="progress-track-movies" class="progress-track">
+                  <div class="progress-track-head">
+                    <span class="progress-track-title">
+                      <strong>MOVIES</strong>
+                      <span class="track-live-pill" hidden>ACTIVE</span>
+                    </span>
+                    <span id="progress-movies-percent" class="progress-track-pct">0%</span>
+                  </div>
+                  <progress id="progress-movies-bar" class="track-bar track-bar-movie" max="100" value="0" aria-label="Enriched movie IDs"></progress>
+                  <div class="progress-counts">
+                    <strong id="progress-movies-completed">— / — IDs</strong>
+                    <span id="progress-movies-remaining">— left</span>
+                  </div>
+                  <span id="progress-source" class="progress-source">Waiting for movie snapshot</span>
+                </div>
+
+                <div id="progress-track-tv" class="progress-track">
+                  <div class="progress-track-head">
+                    <span class="progress-track-title">
+                      <strong>TV SERIES</strong>
+                      <span class="track-live-pill" hidden>ACTIVE</span>
+                    </span>
+                    <span id="progress-tv-percent" class="progress-track-pct">0%</span>
+                  </div>
+                  <progress id="progress-tv-bar" class="track-bar track-bar-tv" max="100" value="0" aria-label="Enriched TV series IDs"></progress>
+                  <div class="progress-counts">
+                    <strong id="progress-tv-completed">— / — IDs</strong>
+                    <span id="progress-tv-remaining">— left</span>
+                  </div>
+                  <span id="progress-tv-source" class="progress-source">Waiting for TV series snapshot</span>
+                </div>
+
+                <div id="progress-track-library" class="progress-track" hidden>
+                  <div class="progress-track-head">
+                    <span class="progress-track-title">
+                      <strong>CINESCOPE LIBRARY</strong>
+                      <span class="track-live-pill" hidden>ACTIVE</span>
+                    </span>
+                    <span id="progress-library-percent" class="progress-track-pct">0%</span>
+                  </div>
+                  <progress id="progress-library-bar" class="track-bar track-bar-library" max="100" value="0" aria-label="Hydrated CineScope user library"></progress>
+                  <div class="progress-counts">
+                    <strong id="progress-library-completed">— / — titles</strong>
+                    <span id="progress-library-remaining">— left</span>
+                  </div>
+                  <span class="progress-source">Imported user Movies &amp; TV</span>
+                </div>
+              </div>
             </div>
-            <span id="progress-source" class="progress-source">Waiting for the local TMDB ID export</span>
           </div>
           <div class="export-refresh-card">
             <strong>DAILY TMDB ID EXPORT</strong>
@@ -95,22 +168,22 @@
           <article class="metric-card metric-primary">
             <div class="metric-top"><span>CATALOG TITLES</span><span class="metric-icon">▤</span></div>
             <strong id="metric-movies" class="metric-value">—</strong>
-            <span id="metric-movies-foot" class="metric-foot">Enriched movie records</span>
+            <span id="metric-movies-foot" class="metric-foot">Enriched movie &amp; TV records</span>
           </article>
           <article class="metric-card">
             <div class="metric-top"><span>TMDB AVERAGE</span><span class="metric-icon">✳</span></div>
             <strong id="metric-rating" class="metric-value">—</strong>
-            <span class="metric-foot">Mean rated-title score (votes &gt; 0)</span>
+            <span id="metric-rating-foot" class="metric-foot">Mean rated-title score (votes &gt; 0)</span>
           </article>
           <article class="metric-card">
-            <div class="metric-top"><span>KEYWORD LINKS</span><span class="metric-icon">⌗</span></div>
+            <div class="metric-top"><span>KEYWORD &amp; GRAPH</span><span class="metric-icon">⌗</span></div>
             <strong id="metric-keywords" class="metric-value">—</strong>
-            <span id="metric-keywords-foot" class="metric-foot">Movie-to-keyword associations</span>
+            <span id="metric-keywords-foot" class="metric-foot">Movie &amp; TV keyword links</span>
           </article>
           <article class="metric-card">
-            <div class="metric-top"><span>PEOPLE IN GRAPH</span><span class="metric-icon">◎</span></div>
+            <div class="metric-top"><span>PEOPLE &amp; CLUSTERS</span><span class="metric-icon">◎</span></div>
             <strong id="metric-people" class="metric-value">—</strong>
-            <span class="metric-foot"><span id="metric-credits">—</span> cast &amp; crew credits</span>
+            <span class="metric-foot"><span id="metric-credits">—</span> credits · <span id="metric-clusters">0</span> clusters</span>
           </article>
         </section>
 
@@ -120,11 +193,16 @@
               <div class="panel-heading">
                 <div>
                   <div class="eyebrow">01 <span class="eyebrow-line"></span> CATALOG EXPLORER</div>
-                  <h2>Movie records</h2>
+                  <h2 id="catalog-heading">Movie records</h2>
                 </div>
                 <span id="result-count" class="result-count">Loading…</span>
               </div>
               <div class="filter-row">
+                <select id="media-type-filter" aria-label="Filter by media type">
+                  <option value="all" selected>All titles (Movies + TV)</option>
+                  <option value="movie">Movies only</option>
+                  <option value="tv">TV Series only</option>
+                </select>
                 <label class="search-box">
                   <span aria-hidden="true">⌕</span>
                   <input id="search-input" type="search" placeholder="Search title…" autocomplete="off">
@@ -133,7 +211,7 @@
                 <select id="genre-filter" aria-label="Filter by genre">
                   <option value="">All genres</option>
                 </select>
-                <select id="sort-select" aria-label="Sort movies">
+                <select id="sort-select" aria-label="Sort catalog">
                   <option value="weighted:desc">Top weighted rating</option>
                   <option value="popularity:desc">Most popular</option>
                   <option value="votes:desc">Most voted</option>
@@ -162,13 +240,16 @@
                   <option value="disliked">Disliked</option>
                   <option value="dismissed">Dismissed</option>
                 </select>
+                <select id="cluster-filter" aria-label="Filter by cluster">
+                  <option value="">All thematic clusters</option>
+                </select>
               </div>
               <div class="table-wrap">
                 <table class="movie-table">
                   <thead>
                     <tr>
                       <th scope="col" class="col-title">TITLE</th>
-                      <th scope="col" class="col-genres">GENRES</th>
+                      <th scope="col" class="col-genres">GENRES / CLUSTER</th>
                       <th scope="col" class="col-keywords">KW</th>
                       <th scope="col" class="col-rating">RATING</th>
                       <th scope="col" class="col-pop">POPULARITY</th>
@@ -188,10 +269,127 @@
               </div>
             </section>
 
+            <section id="user-lab" class="panel user-panel">
+              <div class="panel-heading">
+                <div>
+                  <div class="eyebrow">02 <span class="eyebrow-line"></span> CINESCOPE USER BACKUP &amp; TASTE DNA</div>
+                  <h2>Personal taste profile &amp; islands</h2>
+                </div>
+                <span id="user-profile-badge" class="status-badge">NO BACKUP</span>
+              </div>
+              <div class="user-import-bar">
+                <div class="user-import-copy">
+                  <strong id="user-import-title">Import CineScope Backup (.json)</strong>
+                  <span id="user-import-subtitle">Supports v2.0+ modern &amp; legacy exports: Movies, TV Series, Favorite People, Universes, TV Progress &amp; Search History.</span>
+                </div>
+                <div class="user-import-actions">
+                  <label class="file-upload-btn" for="backup-file-input">
+                    <span>Upload backup JSON ↑</span>
+                    <input id="backup-file-input" type="file" accept=".json,application/json" hidden>
+                  </label>
+                  <button id="hydrate-library-btn" class="secondary-button" type="button" disabled>Hydrate missing titles</button>
+                </div>
+              </div>
+              <div id="user-stats-strip" class="user-stats-strip"></div>
+              <div class="user-dna-section">
+                <div class="section-mini-head">
+                  <strong>LEARNED MULTI-CENTROID TASTE ISLANDS</strong>
+                  <small id="islands-subtitle">Distinct sub-profiles learned from watched, completed TV &amp; high-intent picks</small>
+                </div>
+                <div id="taste-islands-grid" class="taste-islands-grid">
+                  <div class="empty-inline">Import a CineScope backup or mark catalog items as Watched/Liked to discover Taste Islands.</div>
+                </div>
+              </div>
+              <details class="user-extras-drawer">
+                <summary>Inspect Favorite Artists, Tracked Universes, TV Episode Completion &amp; Languages</summary>
+                <div id="user-extras-body" class="user-extras-body"></div>
+              </details>
+            </section>
+
+            <section id="clusters" class="panel cluster-panel">
+              <div class="panel-heading">
+                <div>
+                  <div class="eyebrow">03 <span class="eyebrow-line"></span> UMAP + HDBSCAN MANIFOLD</div>
+                  <h2>2D Cinema &amp; TV Cluster Galaxy</h2>
+                </div>
+                <span id="cluster-meta-badge" class="result-count">Not computed yet</span>
+              </div>
+              <div class="cluster-toolbar">
+                <select id="cluster-algo-select" aria-label="Clustering algorithm">
+                  <option value="hdbscan" selected>HDBSCAN (Auto density micro-clusters)</option>
+                  <option value="kmeans">K-Means (Balanced K partitions)</option>
+                </select>
+                <select id="cluster-media-select" aria-label="Cluster media scope">
+                  <option value="all" selected>Movies + TV Series</option>
+                  <option value="movie">Movies only</option>
+                  <option value="tv">TV Series only</option>
+                </select>
+                <select id="cluster-param-select" aria-label="Cluster granularity">
+                  <option value="14">Fine granularity (min 14 / K=18)</option>
+                  <option value="22" selected>Balanced granularity (min 22 / K=14)</option>
+                  <option value="35">Broad macro themes (min 35 / K=10)</option>
+                </select>
+                <label class="toggle-chip">
+                  <input id="highlight-user-toggle" type="checkbox" checked>
+                  <span>Highlight my library ★</span>
+                </label>
+                <button id="run-clustering-btn" class="primary-button compact-primary" type="button">Recompute clusters <span>✦</span></button>
+              </div>
+              <div class="galaxy-stage">
+                <canvas id="cluster-canvas" width="900" height="440" aria-label="2D UMAP movie and TV cluster scatter plot"></canvas>
+                <div id="galaxy-loader" class="galaxy-loader" role="status" aria-live="polite" hidden>
+                  <span class="orbital-spinner" aria-hidden="true"></span>
+                  <strong id="galaxy-loader-title">PROJECTING MANIFOLD</strong>
+                  <small id="galaxy-loader-detail">Computing 2D UMAP coordinates &amp; micro-clusters…</small>
+                </div>
+                <div id="galaxy-tooltip" class="galaxy-tooltip" hidden></div>
+                <div class="galaxy-legend-hint">Gold ★ = Watched · Crimson ● = Watchlist · Click any point to inspect</div>
+              </div>
+              <div id="cluster-pills" class="cluster-pills"></div>
+            </section>
+
+            <section id="recommender" class="panel recommender-panel">
+              <div class="panel-heading">
+                <div>
+                  <div class="eyebrow">04 <span class="eyebrow-line"></span> MULTI-SCENARIO ENGINE</div>
+                  <h2>Recommender Lab</h2>
+                </div>
+                <select id="rec-media-filter" aria-label="Recommendation media filter">
+                  <option value="all" selected>Movies &amp; TV</option>
+                  <option value="movie">Movies only</option>
+                  <option value="tv">TV Series only</option>
+                </select>
+              </div>
+              <div id="rec-scenario-tabs" class="change-tabs rec-tabs" role="tablist">
+                <button class="change-tab active" type="button" role="tab" data-rec-mode="discover">Personal Picks (Discover)</button>
+                <button class="change-tab" type="button" role="tab" data-rec-mode="lanes">CineScope Swimlanes</button>
+                <button class="change-tab" type="button" role="tab" data-rec-mode="watchlist">CineMatch Watchlist</button>
+                <button class="change-tab" type="button" role="tab" data-rec-mode="similar">Similar to Selected</button>
+                <button class="change-tab" type="button" role="tab" data-rec-mode="vibe">Semantic Vibe Search</button>
+              </div>
+              <div id="rec-vibe-controls" class="rec-subbar" hidden>
+                <label class="search-box">
+                  <span aria-hidden="true">✦</span>
+                  <input id="vibe-query-input" type="search" placeholder="Describe a theme or vibe (e.g. time loop mystery, indian courtroom thriller, dystopia)…" autocomplete="off">
+                </label>
+                <button id="run-vibe-btn" class="secondary-button" type="button">Search vibe <span>→</span></button>
+              </div>
+              <div id="rec-similar-controls" class="rec-subbar" hidden>
+                <span id="similar-seed-label" class="rec-seed-note">Select a Movie or TV Series in the catalog to inspect hybrid neighbors.</span>
+                <label class="toggle-chip">
+                  <input id="include-collection-toggle" type="checkbox">
+                  <span>Include same franchise/collection</span>
+                </label>
+              </div>
+              <div id="rec-results-body" class="rec-results-body">
+                <div class="empty-inline">Computing personalized recommendations…</div>
+              </div>
+            </section>
+
             <section id="pipeline" class="panel pipeline-panel">
               <div class="panel-heading">
                 <div>
-                  <div class="eyebrow">02 <span class="eyebrow-line"></span> DATA PIPELINE</div>
+                  <div class="eyebrow">05 <span class="eyebrow-line"></span> DATA PIPELINE &amp; 7 DAILY EXPORTS</div>
                   <h2>Ingestion control</h2>
                 </div>
                 <span id="ingestion-status" class="status-badge">IDLE</span>
@@ -200,43 +398,43 @@
                 <div class="pipeline-track" aria-label="Research workflow stages">
                   <div class="pipeline-stage stage-done">
                     <span class="stage-node">✓</span>
-                    <div><strong>ID EXPORT</strong><small>Popularity-ranked queue</small></div>
+                    <div><strong>7 TMDB EXPORTS</strong><small>Movies, TV, People, Keywords…</small></div>
                   </div>
                   <div class="pipeline-stage" id="metadata-stage">
                     <span class="stage-node">02</span>
                     <div><strong>TMDB METADATA</strong><small id="metadata-stage-note">Ready to enrich</small></div>
                   </div>
-                  <div class="pipeline-stage stage-pending">
+                  <div class="pipeline-stage stage-done" id="feature-stage">
                     <span class="stage-node">03</span>
-                    <div><strong>FEATURE MODEL</strong><small>Embeddings &amp; graph</small></div>
+                    <div><strong>USER &amp; FEATURES</strong><small id="feature-stage-note">TF-IDF + SVD + Graph</small></div>
                   </div>
-                  <div class="pipeline-stage stage-pending">
+                  <div class="pipeline-stage" id="cluster-stage">
                     <span class="stage-node">04</span>
-                    <div><strong>CLUSTER REVIEW</strong><small>Multi-view scenarios</small></div>
+                    <div><strong>CLUSTER &amp; REC</strong><small id="cluster-stage-note">UMAP + HDBSCAN</small></div>
                   </div>
                 </div>
                 <div class="ingestion-controls">
                   <div class="ingestion-copy">
                     <strong id="ingestion-summary">No extraction running</strong>
-                    <span id="ingestion-detail">Prioritize high-signal movies by popularity or run targeted batches.</span>
+                    <span id="ingestion-detail">Enrich Movies, TV Series, or missing titles from your CineScope library.</span>
                   </div>
                   <div class="pipeline-options">
                     <label class="option-field">
                       <span>TARGET SCOPE</span>
                       <select id="batch-preset" aria-label="Extraction scope">
-                        <option value="tier1">Tier 1 · Core Gold (Pop ≥ 2.0, ~20k)</option>
-                        <option value="tier2">Tier 2 · Global Cinema (Pop ≥ 1.0, ~67k)</option>
-                        <option value="batch100" selected>Pilot Batch · Top 100 un-enriched</option>
-                        <option value="batch500">Batch · Top 500 un-enriched</option>
-                        <option value="all">Full Export · All non-video IDs</option>
+                        <option value="all_media" selected>All TV &amp; Movies · Full Export (No limit)</option>
+                        <option value="all_movies">All Movies · Full Export (No limit)</option>
+                        <option value="all_tv">All TV Series · Full Export (No limit)</option>
+                        <option value="hydrate_library">CineScope Library · Enrich all missing user Movies &amp; TV</option>
+                        <option value="retry_failed">Recovery · Retry all failed Movies &amp; TV records</option>
                       </select>
                     </label>
                     <div class="option-grid-2">
                       <label class="option-field">
                         <span>PACING</span>
                         <select id="rps-select" aria-label="Requests per second">
-                          <option value="5" selected>5 req/s (Safe)</option>
-                          <option value="15">15 req/s (Fast)</option>
+                          <option value="5">5 req/s (Safe)</option>
+                          <option value="15" selected>15 req/s (Fast)</option>
                           <option value="25">25 req/s (Turbo)</option>
                         </select>
                       </label>
@@ -254,12 +452,76 @@
                     <button id="stop-batch" class="secondary-button" type="button" disabled>Stop extraction</button>
                   </div>
                 </div>
+                <div id="integrity-bar" class="integrity-bar">
+                  <div class="integrity-copy">
+                    <strong>DATA INTEGRITY &amp; FAILED RECOVERY</strong>
+                    <span id="integrity-summary">Checking SQLite WAL, foreign keys, stranded fetches &amp; failed records…</span>
+                  </div>
+                  <div class="integrity-actions">
+                    <button id="retry-failed-btn" class="secondary-button mini-btn" type="button" disabled>Retry failed (0) ↻</button>
+                    <button id="inspect-missed-btn" class="secondary-button mini-btn" type="button">Inspect missed / failed ↗</button>
+                    <button id="heal-db-btn" class="secondary-button mini-btn" type="button">Verify &amp; heal DB ✓</button>
+                  </div>
+                </div>
+                <div class="exports-hub-wrap">
+                  <div class="section-mini-head">
+                    <strong>ALL 7 TMDB DAILY EXPORTS (/p/exports)</strong>
+                    <button id="sync-all-exports-btn" class="secondary-button mini-btn" type="button">Sync all 7 daily exports <span>↻</span></button>
+                  </div>
+                  <div id="exports-hub-grid" class="exports-hub-grid"></div>
+                </div>
                 <div id="ingestion-errors" class="ingestion-errors" aria-live="polite" hidden>
                   <strong>Recent extraction errors</strong>
                   <ul id="ingestion-error-list"></ul>
                 </div>
               </div>
-              <p class="privacy-note"><span>●</span> Runs on localhost · popularity-prioritized · compressed raw storage · no token sent to browser</p>
+              <p class="privacy-note"><span>●</span> Runs on localhost · popularity-prioritized · 18+ adult content excluded · no token sent to browser</p>
+            </section>
+
+            <section id="run-logs" class="panel logs-panel">
+              <div class="panel-heading">
+                <div>
+                  <div class="eyebrow">06 <span class="eyebrow-line"></span> PIPELINE DIAGNOSTICS &amp; AUDIT TRAIL</div>
+                  <h2>Run logs &amp; execution history</h2>
+                </div>
+                <span id="logs-status-badge" class="status-badge">READY</span>
+              </div>
+              <div class="logs-toolbar">
+                <select id="logs-type-filter" aria-label="Filter runs by operation type">
+                  <option value="all" selected>All operations</option>
+                  <option value="export_sync">Daily export syncs</option>
+                  <option value="tmdb_enrichment">TMDB enrichment</option>
+                  <option value="library_hydration">Library hydration</option>
+                  <option value="retry_failed">Failed retries</option>
+                  <option value="cinescope_import">CineScope imports</option>
+                  <option value="clustering">UMAP clustering</option>
+                  <option value="diagnostics">DB integrity checks</option>
+                </select>
+                <select id="logs-status-filter" aria-label="Filter runs by status">
+                  <option value="all" selected>All statuses</option>
+                  <option value="completed">Completed</option>
+                  <option value="running">Running</option>
+                  <option value="errors">Errors &amp; warnings</option>
+                  <option value="stopped">Stopped</option>
+                </select>
+                <span id="logs-dir-hint" class="logs-dir-hint">Disk logs: data/logs/*.log</span>
+                <button id="refresh-logs-btn" class="secondary-button mini-btn" type="button">Refresh logs <span>↻</span></button>
+              </div>
+              <div class="logs-split-grid">
+                <div id="runs-list" class="runs-list" role="list" aria-label="Pipeline run history">
+                  <div class="empty-inline">Loading run history…</div>
+                </div>
+                <div class="run-viewer">
+                  <div class="run-viewer-head">
+                    <div class="run-viewer-title-wrap">
+                      <strong id="run-log-viewer-title">Select a run to inspect its log file</strong>
+                      <span id="run-log-viewer-meta" class="logs-file-pill">—</span>
+                    </div>
+                    <button id="copy-run-log-btn" class="secondary-button mini-btn" type="button" disabled>Copy log</button>
+                  </div>
+                  <pre id="run-log-content" class="run-log-pre">Every export sync, TMDB extraction, library hydration, CineScope backup upload, and clustering run writes a timestamped .log file to data/logs/ and streams live diagnostics here.</pre>
+                </div>
+              </div>
             </section>
           </div>
 
@@ -268,19 +530,19 @@
               <div class="panel-heading detail-heading">
                 <div>
                   <div class="eyebrow">SELECTED RECORD</div>
-                  <h2 id="detail-title">Pick a movie</h2>
+                  <h2 id="detail-title">Pick a movie or series</h2>
                 </div>
                 <span id="detail-id" class="id-pill">—</span>
               </div>
               <div id="movie-detail" class="detail-body">
-                <div class="detail-empty"><span>◉</span><p>Select a catalog row to inspect normalized features, crew/cast, taste signals, and the raw TMDB response.</p></div>
+                <div class="detail-empty"><span>◉</span><p>Select any Movie, TV Series, Cluster point, or Recommendation card to inspect normalized features, crew/cast, taste signals, and raw TMDB JSON.</p></div>
               </div>
             </section>
 
             <section id="tables" class="panel tables-panel">
               <div class="panel-heading compact-heading">
                 <div>
-                  <div class="eyebrow">03 <span class="eyebrow-line"></span> SQLITE</div>
+                  <div class="eyebrow">07 <span class="eyebrow-line"></span> SQLITE</div>
                   <h2>Data tables</h2>
                 </div>
                 <span id="table-count" class="subtle-count">—</span>
@@ -304,6 +566,7 @@
             <div id="change-scope-tabs" class="change-tabs" role="tablist" aria-label="Comparison scope">
               <button class="change-tab active" type="button" role="tab" aria-selected="true" data-scope="snapshot">Daily snapshots</button>
               <button class="change-tab" type="button" role="tab" aria-selected="false" data-scope="enrichment">Local enrichment</button>
+              <button class="change-tab" type="button" role="tab" aria-selected="false" data-scope="recovery">Failed &amp; missed</button>
             </div>
             <p id="changes-description" class="changes-description"></p>
             <div id="change-kind-tabs" class="change-tabs change-kind-tabs" role="tablist" aria-label="Change category"></div>
@@ -336,7 +599,7 @@
 
         <footer class="footer">
           <span>CINESCOPE RECOMMENDER LAB</span>
-          <span>Local research workspace <i>·</i> Phase 1 Foundation</span>
+          <span>Local research workspace <i>·</i> Phase 2 Clustering &amp; Personalization</span>
         </footer>
       </main>
     </div>

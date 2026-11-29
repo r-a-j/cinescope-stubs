@@ -17,6 +17,8 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from .catalog_store import CatalogStore
+from .cinescope_import import is_explicit_adult_payload
+from .models import ExportKind
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -27,7 +29,12 @@ APPEND_TO_RESPONSE = (
     "credits,keywords,release_dates,external_ids,"
     "recommendations,similar,alternative_titles,watch/providers,videos,reviews"
 )
+TV_APPEND_TO_RESPONSE = (
+    "aggregate_credits,credits,keywords,content_ratings,external_ids,"
+    "recommendations,similar,alternative_titles,watch/providers,videos,reviews"
+)
 RETRYABLE_HTTP_STATUSES = frozenset({408, 425, 429})
+MAX_CONSECUTIVE_TRANSPORT_FAILURES = 5
 USER_AGENT = "CineScopeRecommenderResearch/0.2"
 
 
@@ -74,7 +81,10 @@ def load_access_token(env_file: Path | None) -> str:
     raise RuntimeError("TMDB_ACCESS_TOKEN was not found in the configured env file.")
 
 
-def iter_movie_records(path: Path) -> Iterator[dict[str, Any]]:
+def iter_export_records(
+    path: Path, export_kind: str = ExportKind.MOVIE.value
+) -> Iterator[dict[str, Any]]:
+    """Stream JSON-lines records from any of the 7 TMDB daily export files."""
     opener: Callable[..., Any] = gzip.open if path.suffix.lower() == ".gz" else open
     with opener(path, "rt", encoding="utf-8") as source:
         for line_number, line in enumerate(source, 1):
@@ -87,23 +97,49 @@ def iter_movie_records(path: Path) -> Iterator[dict[str, Any]]:
                 raise ValueError(f"Invalid JSON on export line {line_number}") from error
             tmdb_id = row.get("id") if isinstance(row, dict) else None
             if isinstance(tmdb_id, bool) or not isinstance(tmdb_id, int) or tmdb_id <= 0:
-                raise ValueError(f"Invalid TMDB movie ID on export line {line_number}")
-            yield {
-                "id": tmdb_id,
-                "original_title": (
-                    row.get("original_title")
-                    if isinstance(row.get("original_title"), str)
-                    else None
-                ),
-                "popularity": (
-                    row.get("popularity")
-                    if isinstance(row.get("popularity"), (int, float))
-                    and not isinstance(row.get("popularity"), bool)
-                    else None
-                ),
-                "adult": row.get("adult") if isinstance(row.get("adult"), bool) else None,
-                "video": row.get("video") if isinstance(row.get("video"), bool) else None,
-            }
+                raise ValueError(f"Invalid TMDB {export_kind} ID on export line {line_number}")
+
+            pop = row.get("popularity")
+            popularity = (
+                pop if isinstance(pop, (int, float)) and not isinstance(pop, bool) else None
+            )
+            adult = row.get("adult") if isinstance(row.get("adult"), bool) else None
+
+            if export_kind == ExportKind.MOVIE.value:
+                yield {
+                    "id": tmdb_id,
+                    "original_title": (
+                        row.get("original_title")
+                        if isinstance(row.get("original_title"), str)
+                        else None
+                    ),
+                    "popularity": popularity,
+                    "adult": adult,
+                    "video": row.get("video") if isinstance(row.get("video"), bool) else None,
+                }
+            elif export_kind == ExportKind.TV_SERIES.value:
+                yield {
+                    "id": tmdb_id,
+                    "original_name": (
+                        row.get("original_name")
+                        if isinstance(row.get("original_name"), str)
+                        else (row.get("name") if isinstance(row.get("name"), str) else None)
+                    ),
+                    "popularity": popularity,
+                    "adult": adult,
+                }
+            else:
+                name_val = row.get("name") or row.get("original_name") or row.get("original_title")
+                yield {
+                    "id": tmdb_id,
+                    "name": name_val if isinstance(name_val, str) else None,
+                    "popularity": popularity,
+                    "adult": adult,
+                }
+
+
+def iter_movie_records(path: Path) -> Iterator[dict[str, Any]]:
+    yield from iter_export_records(path, ExportKind.MOVIE.value)
 
 
 def iter_movie_ids(path: Path) -> Iterator[int]:
@@ -155,13 +191,34 @@ class TmdbClient:
         self.last_request_started: float | None = None
 
     def fetch_movie(self, tmdb_id: int, language: str = "en-US") -> dict[str, Any] | None:
+        return self._fetch_entity(
+            "movie", tmdb_id, language=language, append_to_response=APPEND_TO_RESPONSE
+        )
+
+    def fetch_tv(self, tmdb_id: int, language: str = "en-US") -> dict[str, Any] | None:
+        return self._fetch_entity(
+            "tv", tmdb_id, language=language, append_to_response=TV_APPEND_TO_RESPONSE
+        )
+
+    def fetch_collection(self, collection_id: int, language: str = "en-US") -> dict[str, Any] | None:
+        return self._fetch_entity("collection", collection_id, language=language)
+
+    def _fetch_entity(
+        self,
+        entity_path: str,
+        tmdb_id: int,
+        *,
+        language: str = "en-US",
+        append_to_response: str | None = None,
+    ) -> dict[str, Any] | None:
         if isinstance(tmdb_id, bool) or not isinstance(tmdb_id, int) or tmdb_id <= 0:
             raise ValueError("tmdb_id must be a positive integer")
-        query = urlencode(
-            {"language": language, "append_to_response": APPEND_TO_RESPONSE}
-        )
+        params: dict[str, str] = {"language": language}
+        if append_to_response:
+            params["append_to_response"] = append_to_response
+        query = urlencode(params)
         request = Request(
-            f"https://api.themoviedb.org/3/movie/{tmdb_id}?{query}",
+            f"https://api.themoviedb.org/3/{entity_path}/{tmdb_id}?{query}",
             headers={
                 "Authorization": f"Bearer {self.access_token}",
                 "Accept": "application/json",
@@ -176,7 +233,9 @@ class TmdbClient:
                 with self.opener(request, timeout=self.timeout_seconds) as response:
                     payload = json.loads(response.read().decode("utf-8"))
                 if not isinstance(payload, dict):
-                    raise ValueError(f"TMDB movie {tmdb_id} response was not a JSON object")
+                    raise ValueError(
+                        f"TMDB {entity_path} {tmdb_id} response was not a JSON object"
+                    )
                 return payload
             except HTTPError as error:
                 if error.code == 404:
@@ -203,7 +262,7 @@ class TmdbClient:
             ) as error:
                 if attempt >= self.max_retries:
                     raise RuntimeError(
-                        f"TMDB request for movie {tmdb_id} failed after "
+                        f"TMDB request for {entity_path} {tmdb_id} failed after "
                         f"{self.max_retries + 1} attempts: {error}"
                     ) from error
                 delay = min(2**attempt, 60)
@@ -238,12 +297,28 @@ class TmdbClient:
             )
 
 
-def _ensure_inventory_synced(store: CatalogStore, export_path: Path) -> None:
+def _ensure_inventory_synced(
+    store: CatalogStore, export_path: Path, media_type: str = "movie"
+) -> None:
     resolved = str(export_path.resolve())
-    saved_path = store.get_dashboard_state("active_export_path")
-    inv_count = store.connection.execute("SELECT COUNT(*) FROM movie_id_inventory").fetchone()[0]
-    if inv_count == 0 or saved_path != resolved:
-        store.replace_movie_id_inventory(iter_movie_records(export_path), export_path)
+    if media_type == "tv":
+        row = store.connection.execute(
+            "SELECT source_path FROM export_snapshots WHERE export_kind = 'tv_series'"
+        ).fetchone()
+        inv_count = store.connection.execute("SELECT COUNT(*) FROM tv_id_inventory").fetchone()[0]
+        if inv_count == 0 or (row and row[0] != resolved):
+            store.sync_export_snapshot(
+                ExportKind.TV_SERIES.value,
+                iter_export_records(export_path, ExportKind.TV_SERIES.value),
+                export_path,
+            )
+    else:
+        saved_path = store.get_dashboard_state("active_export_path")
+        inv_count = store.connection.execute(
+            "SELECT COUNT(*) FROM movie_id_inventory"
+        ).fetchone()[0]
+        if inv_count == 0 or saved_path != resolved:
+            store.replace_movie_id_inventory(iter_movie_records(export_path), export_path)
 
 
 def ingest_export(
@@ -261,6 +336,9 @@ def ingest_export(
     min_popularity: float | None = None,
     exclude_video: bool = False,
     retry_failed: bool = True,
+    media_type: str = "movie",
+    db_write_lock: threading.Lock | None = None,
+    stats_out: dict[str, int] | None = None,
 ) -> tuple[int, int, int]:
     if limit is not None and limit <= 0:
         raise ValueError("limit must be positive")
@@ -268,8 +346,10 @@ def ingest_export(
         raise ValueError("requests-per-second must be greater than 0 and no more than 40")
     if strategy not in {"sequential", "popularity"}:
         raise ValueError("strategy must be 'sequential' or 'popularity'")
+    if media_type not in {"movie", "tv"}:
+        raise ValueError("media_type must be 'movie' or 'tv'")
 
-    store = CatalogStore(database_path)
+    store = CatalogStore(database_path, write_lock=db_write_lock)
 
     def record_retry(tmdb_id: int, message: str) -> None:
         store.record_ingestion_error("retry", message, tmdb_id)
@@ -280,7 +360,9 @@ def ingest_export(
         stop_event=stop_event,
         retry_callback=record_retry,
     )
-    processed = succeeded = not_found = 0
+    processed = succeeded = not_found = failed_count = rejected_count = 0
+    consecutive_transport_failures = 0
+    entity_label = "TV series" if media_type == "tv" else "Movie"
 
     def report_progress(tmdb_id: int) -> None:
         if succeeded + not_found > processed:
@@ -289,21 +371,35 @@ def ingest_export(
             progress_callback(processed, succeeded, not_found, tmdb_id)
 
     try:
-        store.reset_interrupted_fetches("movie")
+        store.reset_interrupted_fetches(media_type)
 
         use_inventory_queue = (
             strategy == "popularity" or min_popularity is not None or exclude_video
         )
         if use_inventory_queue:
-            _ensure_inventory_synced(store, export_path)
-            candidate_ids: Iterable[int] = store.select_candidate_movie_ids(
-                min_popularity=min_popularity,
-                exclude_video=exclude_video,
-                retry_failed=retry_failed,
-                limit=limit if strategy == "popularity" else None,
-            )
+            _ensure_inventory_synced(store, export_path, media_type)
+            if media_type == "tv":
+                candidate_ids: Iterable[int] = store.select_candidate_tv_ids(
+                    min_popularity=min_popularity,
+                    retry_failed=retry_failed,
+                    limit=limit if strategy == "popularity" else None,
+                )
+            else:
+                candidate_ids = store.select_candidate_movie_ids(
+                    min_popularity=min_popularity,
+                    exclude_video=exclude_video,
+                    retry_failed=retry_failed,
+                    limit=limit if strategy == "popularity" else None,
+                )
         else:
-            candidate_ids = iter_movie_ids(export_path)
+            export_kind = (
+                ExportKind.TV_SERIES.value if media_type == "tv" else ExportKind.MOVIE.value
+            )
+            candidate_ids = (
+                rec["id"]
+                for rec in iter_export_records(export_path, export_kind)
+                if not rec.get("adult")
+            )
 
         skipped_statuses = (
             {"fetched", "not_found", "rejected"}
@@ -314,82 +410,352 @@ def ingest_export(
         for tmdb_id in candidate_ids:
             if stop_event is not None and stop_event.is_set():
                 break
-            prev_status, prev_attempts, prev_error = store.get_status_detail(tmdb_id)
+            prev_status, prev_attempts, prev_error = store.get_status_detail(
+                tmdb_id, media_type=media_type
+            )
             if prev_status in skipped_statuses:
-                continue
+                has_cat = store.connection.execute(
+                    "SELECT 1 FROM media_catalog WHERE media_type = ? AND tmdb_id = ?",
+                    (media_type, tmdb_id),
+                ).fetchone()
+                if prev_status != "fetched" or has_cat is not None:
+                    continue
+            elif prev_status is None:
+                # Heal unindexed row already present in media_catalog without re-requesting TMDB
+                has_cat = store.connection.execute(
+                    "SELECT 1 FROM media_catalog WHERE media_type = ? AND tmdb_id = ? AND COALESCE(adult, 0) = 0",
+                    (media_type, tmdb_id),
+                ).fetchone()
+                if has_cat is not None:
+                    store.mark_status(tmdb_id, "fetched", media_type=media_type)
+                    continue
             if limit is not None and processed >= limit:
                 break
 
-            store.mark_status(tmdb_id, "fetching")
+            store.mark_status(tmdb_id, "fetching", media_type=media_type)
             processed += 1
             report_progress(tmdb_id)
             try:
-                payload = client.fetch_movie(tmdb_id, language)
+                payload = (
+                    client.fetch_tv(tmdb_id, language)
+                    if media_type == "tv"
+                    else client.fetch_movie(tmdb_id, language)
+                )
+                consecutive_transport_failures = 0
             except IngestionStopped:
                 store.revert_unstarted_fetch(
-                    tmdb_id, prev_status, prev_attempts, prev_error
+                    tmdb_id, prev_status, prev_attempts, prev_error, media_type=media_type
                 )
-                processed = max(succeeded + not_found, processed - 1)
+                processed = max(succeeded + not_found + failed_count + rejected_count, processed - 1)
                 break
             except TmdbApiError as error:
+                consecutive_transport_failures = 0
                 status = ingestion_status_for_http_error(error.status)
-                store.mark_status(tmdb_id, status, str(error))
-                print(f"{tmdb_id}: {status} ({error})", file=sys.stderr)
+                store.mark_status(tmdb_id, status, str(error), media_type=media_type)
+                if status == "rejected":
+                    rejected_count += 1
+                else:
+                    failed_count += 1
+                print(f"{media_type}:{tmdb_id}: {status} ({error})", file=sys.stderr)
                 report_progress(tmdb_id)
                 if error.status in {401, 403}:
                     raise RuntimeError(
                         "TMDB rejected the credentials or access; verify the token and permissions."
                     ) from error
                 if stop_on_error:
-                    raise RuntimeError(f"Movie {tmdb_id}: {status} ({error})") from error
+                    raise RuntimeError(f"{entity_label} {tmdb_id}: {status} ({error})") from error
                 continue
             except (RuntimeError, ValueError, OSError, HTTPException) as error:
-                store.mark_status(tmdb_id, "failed", str(error))
-                print(f"{tmdb_id}: failed ({error})", file=sys.stderr)
+                failed_count += 1
+                consecutive_transport_failures += 1
+                store.mark_status(tmdb_id, "failed", str(error), media_type=media_type)
+                print(f"{media_type}:{tmdb_id}: failed ({error})", file=sys.stderr)
                 report_progress(tmdb_id)
                 if stop_on_error:
-                    raise RuntimeError(f"Movie {tmdb_id}: failed ({error})") from error
+                    raise RuntimeError(f"{entity_label} {tmdb_id}: failed ({error})") from error
+                if consecutive_transport_failures >= MAX_CONSECUTIVE_TRANSPORT_FAILURES:
+                    raise RuntimeError(
+                        f"Network connection appears offline ({consecutive_transport_failures} consecutive "
+                        f"unreachable TMDB requests). Saved {succeeded} records safely; reconnect and run 'Retry failed' to resume."
+                    ) from error
                 continue
 
             if payload is None:
-                store.mark_status(tmdb_id, "not_found")
+                store.mark_status(tmdb_id, "not_found", media_type=media_type)
                 not_found += 1
                 report_progress(tmdb_id)
                 continue
             if payload.get("id") != tmdb_id:
                 error = f"TMDB response ID did not match requested ID {tmdb_id}"
-                store.mark_status(tmdb_id, "failed", error)
-                print(f"{tmdb_id}: failed ({error})", file=sys.stderr)
+                failed_count += 1
+                store.mark_status(tmdb_id, "failed", error, media_type=media_type)
+                print(f"{media_type}:{tmdb_id}: failed ({error})", file=sys.stderr)
                 report_progress(tmdb_id)
                 if stop_on_error:
                     raise RuntimeError(error)
                 continue
+            if bool(payload.get("adult")) or is_explicit_adult_payload(
+                str(payload.get("title") or payload.get("name") or ""),
+                payload,
+                media_type=media_type,
+            ):
+                rejected_count += 1
+                store.mark_status(
+                    tmdb_id,
+                    "rejected",
+                    "Filtered 18+ adult content",
+                    media_type=media_type,
+                )
+                report_progress(tmdb_id)
+                continue
             try:
-                store.store_movie(payload)
+                if media_type == "tv":
+                    store.store_tv(payload)
+                else:
+                    store.store_movie(payload)
             except (sqlite3.Error, ValueError, TypeError) as error:
-                store.mark_status(tmdb_id, "failed", str(error))
-                print(f"{tmdb_id}: failed to store response ({error})", file=sys.stderr)
+                failed_count += 1
+                store.mark_status(tmdb_id, "failed", str(error), media_type=media_type)
+                print(
+                    f"{media_type}:{tmdb_id}: failed to store response ({error})",
+                    file=sys.stderr,
+                )
                 report_progress(tmdb_id)
                 if stop_on_error:
                     raise RuntimeError(
-                        f"Movie {tmdb_id}: failed to store response ({error})"
+                        f"{entity_label} {tmdb_id}: failed to store response ({error})"
                     ) from error
                 continue
             succeeded += 1
             report_progress(tmdb_id)
     finally:
+        if stats_out is not None:
+            stats_out.update(
+                {
+                    "processed": processed,
+                    "stored": succeeded,
+                    "notFound": not_found,
+                    "failed": failed_count,
+                    "rejected": rejected_count,
+                }
+            )
         store.close()
     return processed, succeeded, not_found
 
 
+def _enrich_candidate_pairs(
+    store: CatalogStore,
+    client: TmdbClient,
+    candidates: list[tuple[str, int]],
+    *,
+    language: str = "en-US",
+    stop_event: threading.Event | None = None,
+    progress_callback: Callable[[int, int, int, int, str], None] | None = None,
+) -> dict[str, int]:
+    processed = stored_movies = stored_tv = not_found = failed = rejected = 0
+    consecutive_transport_failures = 0
+
+    for media_type, tmdb_id in candidates:
+        if stop_event is not None and stop_event.is_set():
+            break
+        prev_status, prev_attempts, prev_error = store.get_status_detail(
+            tmdb_id, media_type=media_type
+        )
+        store.mark_status(tmdb_id, "fetching", media_type=media_type)
+        processed += 1
+        if progress_callback is not None:
+            progress_callback(processed, stored_movies + stored_tv, not_found, tmdb_id, media_type)
+
+        try:
+            payload = (
+                client.fetch_tv(tmdb_id, language)
+                if media_type == "tv"
+                else client.fetch_movie(tmdb_id, language)
+            )
+            consecutive_transport_failures = 0
+        except IngestionStopped:
+            store.revert_unstarted_fetch(
+                tmdb_id, prev_status, prev_attempts, prev_error, media_type=media_type
+            )
+            processed = max(0, processed - 1)
+            break
+        except TmdbApiError as error:
+            consecutive_transport_failures = 0
+            status = ingestion_status_for_http_error(error.status)
+            store.mark_status(tmdb_id, status, str(error), media_type=media_type)
+            if status == "rejected":
+                rejected += 1
+            else:
+                failed += 1
+            if error.status in {401, 403}:
+                raise RuntimeError(
+                    "TMDB rejected the credentials or access; verify the token and permissions."
+                ) from error
+            continue
+        except (RuntimeError, ValueError, OSError, HTTPException) as error:
+            store.mark_status(tmdb_id, "failed", str(error), media_type=media_type)
+            failed += 1
+            consecutive_transport_failures += 1
+            if consecutive_transport_failures >= MAX_CONSECUTIVE_TRANSPORT_FAILURES:
+                raise RuntimeError(
+                    f"Network connection appears offline ({consecutive_transport_failures} consecutive "
+                    f"unreachable TMDB requests). Saved {stored_movies + stored_tv} titles safely; "
+                    f"reconnect and click 'Retry failed' or 'Hydrate missing titles' to resume."
+                ) from error
+            continue
+
+        if payload is None:
+            store.mark_status(tmdb_id, "not_found", media_type=media_type)
+            not_found += 1
+            continue
+
+        if bool(payload.get("adult")) or is_explicit_adult_payload(
+            str(payload.get("title") or payload.get("name") or ""),
+            payload,
+            media_type=media_type,
+        ):
+            rejected += 1
+            store.mark_status(
+                tmdb_id,
+                "rejected",
+                "Filtered 18+ adult content",
+                media_type=media_type,
+            )
+            continue
+
+        try:
+            if media_type == "tv":
+                store.store_tv(payload)
+                stored_tv += 1
+            else:
+                store.store_movie(payload)
+                stored_movies += 1
+        except (sqlite3.Error, ValueError, TypeError) as error:
+            store.mark_status(tmdb_id, "failed", str(error), media_type=media_type)
+            failed += 1
+            continue
+
+        if progress_callback is not None:
+            progress_callback(processed, stored_movies + stored_tv, not_found, tmdb_id, media_type)
+
+    return {
+        "processed": processed,
+        "stored": stored_movies + stored_tv,
+        "storedMovies": stored_movies,
+        "storedTv": stored_tv,
+        "notFound": not_found,
+        "failed": failed,
+        "rejected": rejected,
+    }
+
+
+def hydrate_user_library(
+    database_path: Path,
+    access_token: str,
+    *,
+    user_id: str = "local",
+    limit: int | None = None,
+    language: str = "en-US",
+    requests_per_second: float = 15.0,
+    stop_event: threading.Event | None = None,
+    progress_callback: Callable[[int, int, int, int, str], None] | None = None,
+    db_write_lock: threading.Lock | None = None,
+) -> dict[str, int]:
+    """Enrich missing Movies and TV Series from an imported CineScope user library via TMDB API."""
+    if requests_per_second <= 0 or requests_per_second > 40:
+        raise ValueError("requests_per_second must be between 0.5 and 40")
+
+    store = CatalogStore(database_path, write_lock=db_write_lock)
+    client = TmdbClient(
+        access_token,
+        request_interval=1 / requests_per_second,
+        stop_event=stop_event,
+        retry_callback=lambda tid, msg: store.record_ingestion_error("library_retry", msg, tid),
+    )
+
+    try:
+        store.reset_interrupted_fetches("movie")
+        store.reset_interrupted_fetches("tv")
+        candidates = store.select_missing_user_library_items(user_id=user_id, limit=limit)
+        return _enrich_candidate_pairs(
+            store,
+            client,
+            candidates,
+            language=language,
+            stop_event=stop_event,
+            progress_callback=progress_callback,
+        )
+    finally:
+        store.close()
+
+
+def retry_failed_records(
+    database_path: Path,
+    access_token: str,
+    *,
+    user_id: str = "local",
+    limit: int | None = None,
+    language: str = "en-US",
+    requests_per_second: float = 10.0,
+    stop_event: threading.Event | None = None,
+    progress_callback: Callable[[int, int, int, int, str], None] | None = None,
+    db_write_lock: threading.Lock | None = None,
+) -> dict[str, int]:
+    """Retry all retryable `status='failed'` Movie and TV records across library and catalog."""
+    if requests_per_second <= 0 or requests_per_second > 40:
+        raise ValueError("requests_per_second must be between 0.5 and 40")
+
+    store = CatalogStore(database_path, write_lock=db_write_lock)
+    client = TmdbClient(
+        access_token,
+        request_interval=1 / requests_per_second,
+        stop_event=stop_event,
+        retry_callback=lambda tid, msg: store.record_ingestion_error("failed_retry", msg, tid),
+    )
+    try:
+        store.reset_interrupted_fetches("movie")
+        store.reset_interrupted_fetches("tv")
+        candidates = store.select_failed_items(user_id=user_id, limit=limit)
+        return _enrich_candidate_pairs(
+            store,
+            client,
+            candidates,
+            language=language,
+            stop_event=stop_event,
+            progress_callback=progress_callback,
+        )
+    finally:
+        store.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Fetch and normalize TMDB movie metadata.")
+    parser = argparse.ArgumentParser(
+        description="Fetch and normalize TMDB movie/TV metadata or import CineScope backups."
+    )
+    parser.add_argument(
+        "--media-type",
+        choices=("movie", "tv"),
+        default="movie",
+        help="Entity type to enrich from TMDB export (default: movie).",
+    )
     parser.add_argument(
         "--export",
         type=Path,
         default=None,
-        help="Path to TMDB movie_ids export (.json.gz or .json). Auto-discovered if omitted.",
+        help="Path to TMDB movie_ids or tv_series_ids export (.json.gz or .json).",
     )
+    parser.add_argument(
+        "--import-cinescope",
+        type=Path,
+        default=None,
+        help="Optional path to a CineScope backup JSON file to import before/instead of extraction.",
+    )
+    parser.add_argument(
+        "--hydrate-user-library",
+        action="store_true",
+        help="Enrich all missing Movie & TV titles from the imported CineScope user library.",
+    )
+    parser.add_argument("--user-id", default="local")
     parser.add_argument("--database", type=Path, default=DEFAULT_DATABASE)
     parser.add_argument("--env-file", type=Path, default=DEFAULT_ENV_FILE)
     parser.add_argument("--limit", type=int, help="Maximum new records to request (default: 10).")
@@ -432,14 +798,61 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    from .tmdb_exports import discover_default_export
+    from .cinescope_import import load_cinescope_backup_file
+    from .tmdb_exports import discover_default_export, discover_export_for_kind
 
     args = build_parser().parse_args(argv)
     if args.all and args.limit is not None:
         raise SystemExit("--all and --limit cannot be combined")
-    export_path = args.export or discover_default_export(PROJECT_ROOT, args.database)
-    if not export_path.is_file():
-        raise SystemExit(f"TMDB movie export not found: {export_path}")
+
+    if args.import_cinescope is not None:
+        if not args.import_cinescope.is_file():
+            raise SystemExit(f"CineScope backup file not found: {args.import_cinescope}")
+        parsed = load_cinescope_backup_file(args.import_cinescope, user_id=args.user_id)
+        store = CatalogStore(args.database)
+        try:
+            summary = store.import_cinescope_backup(parsed)
+        finally:
+            store.close()
+        print(
+            f"Imported CineScope backup: titles={summary['totalLibraryTitles']} "
+            f"(movies={summary['moviesCount']}, tv={summary['tvCount']}), "
+            f"events={summary['eventsGenerated']}, missing_hydration={summary['hydration']['totalMissing']}"
+        )
+        if not args.hydrate_user_library:
+            return 0
+
+    if args.hydrate_user_library:
+        try:
+            token = load_access_token(args.env_file)
+            stats = hydrate_user_library(
+                args.database,
+                token,
+                user_id=args.user_id,
+                limit=args.limit,
+                language=args.language,
+                requests_per_second=args.requests_per_second,
+            )
+        except (OSError, RuntimeError, ValueError) as error:
+            print(f"Hydration stopped: {error}", file=sys.stderr)
+            return 1
+        print(
+            f"Library hydration complete: attempted={stats['processed']}, "
+            f"stored={stats['stored']} (movies={stats['storedMovies']}, tv={stats['storedTv']}), "
+            f"not_found={stats['notFound']}"
+        )
+        return 0
+
+    if args.media_type == "tv":
+        export_path = args.export or discover_export_for_kind(
+            PROJECT_ROOT, ExportKind.TV_SERIES.value, args.database
+        )
+        if export_path is None or not export_path.is_file():
+            raise SystemExit("TMDB TV series export not found; pass --export or sync daily exports.")
+    else:
+        export_path = args.export or discover_default_export(PROJECT_ROOT, args.database)
+        if not export_path.is_file():
+            raise SystemExit(f"TMDB movie export not found: {export_path}")
     try:
         token = load_access_token(args.env_file)
         limit = None if args.all else args.limit if args.limit is not None else 10
@@ -454,6 +867,7 @@ def main(argv: list[str] | None = None) -> int:
             strategy=args.strategy,
             min_popularity=args.min_popularity,
             exclude_video=args.exclude_video,
+            media_type=args.media_type,
         )
     except (OSError, RuntimeError, ValueError) as error:
         print(f"Ingestion stopped: {error}", file=sys.stderr)

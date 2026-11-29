@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cinescope-recommender-clustering"
-version = "0.2.0"
+version = "0.3.0"
 description = "Local TMDB catalog ingestion, interactive management dashboard, and multi-scenario movie/TV clustering & recommendation research lab."
 readme = "README.md"
 requires-python = ">=3.11"

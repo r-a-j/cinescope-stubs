@@ -9,7 +9,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from .models import ExportKind
-from .tmdb_ingest import USER_AGENT, iter_movie_ids, iter_movie_records
+from .tmdb_ingest import USER_AGENT, iter_export_records, iter_movie_ids, iter_movie_records
 
 
 EXPORT_PREFIXES: dict[str, str] = {
@@ -22,6 +22,16 @@ EXPORT_PREFIXES: dict[str, str] = {
     ExportKind.PRODUCTION_COMPANY.value: "production_company_ids",
 }
 
+EXPORT_LABELS: dict[str, str] = {
+    ExportKind.MOVIE.value: "Movies",
+    ExportKind.TV_SERIES.value: "TV Series",
+    ExportKind.PERSON.value: "People",
+    ExportKind.COLLECTION.value: "Collections",
+    ExportKind.TV_NETWORK.value: "TV Networks",
+    ExportKind.KEYWORD.value: "Keywords",
+    ExportKind.PRODUCTION_COMPANY.value: "Production Companies",
+}
+
 EXPORT_URL = "https://files.tmdb.org/p/exports/{prefix}_{date}.json.gz"
 
 
@@ -32,6 +42,13 @@ def daily_export_path(
     if not prefix:
         raise ValueError(f"Unsupported TMDB export kind: {export_kind}")
     return directory / f"{prefix}_{export_date:%m_%d_%Y}.json.gz"
+
+
+def validate_export_file(path: Path, export_kind: str = ExportKind.MOVIE.value) -> int:
+    count = sum(1 for _ in iter_export_records(path, export_kind))
+    if count == 0:
+        raise ValueError(f"TMDB {export_kind} export is empty: {path.name}")
+    return count
 
 
 def validate_movie_export(path: Path) -> int:
@@ -65,12 +82,47 @@ def download_daily_export(
             ) as output:
                 temporary_path = Path(output.name)
                 shutil.copyfileobj(response, output, length=1024 * 1024)
-        count = validate_movie_export(temporary_path)
+        count = (
+            validate_movie_export(temporary_path)
+            if export_kind == ExportKind.MOVIE.value
+            else validate_export_file(temporary_path, export_kind)
+        )
         os.replace(temporary_path, destination)
         return count
     finally:
         if temporary_path is not None and temporary_path.exists():
             temporary_path.unlink()
+
+
+def resolve_and_download_latest_single(
+    directory: Path,
+    export_kind: str = ExportKind.MOVIE.value,
+    reference_date: date | None = None,
+    opener: Callable[..., Any] = urlopen,
+    max_lookback_days: int = 3,
+) -> tuple[date, Path, int]:
+    """Download the latest available single daily export for any of the 7 TMDB export kinds."""
+    anchor = reference_date or datetime.now(timezone.utc).date()
+    last_error: Exception | None = None
+
+    for offset in range(max(1, max_lookback_days + 1)):
+        current_date = anchor - timedelta(days=offset)
+        current_path = daily_export_path(directory, current_date, export_kind)
+        try:
+            if current_path.is_file():
+                count = validate_export_file(current_path, export_kind)
+            else:
+                count = download_daily_export(current_date, current_path, opener, export_kind)
+            return current_date, current_path, count
+        except HTTPError as error:
+            last_error = error
+            if error.code in {403, 404} and offset < max_lookback_days:
+                continue
+            raise
+
+    if last_error is not None:
+        raise last_error
+    raise RuntimeError(f"Unable to resolve a published TMDB {export_kind} export")
 
 
 def resolve_and_download_latest_pair(
@@ -112,54 +164,117 @@ def resolve_and_download_latest_pair(
     raise RuntimeError("Unable to resolve a published TMDB daily export pair")
 
 
-def discover_default_export(project_root: Path, database_path: Path | None = None) -> Path:
-    """Resolve the active or newest local TMDB movie export without hardcoded dates."""
+def parse_export_date(filename: str, export_kind: str = ExportKind.MOVIE.value) -> date | None:
+    prefix = EXPORT_PREFIXES.get(export_kind)
+    if not prefix:
+        return None
+    for fmt in (f"{prefix}_%m_%d_%Y.json.gz", f"{prefix}_%m_%d_%Y.json"):
+        try:
+            return datetime.strptime(filename, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def discover_export_for_kind(
+    project_root: Path,
+    export_kind: str = ExportKind.MOVIE.value,
+    database_path: Path | None = None,
+    export_directory: Path | None = None,
+) -> Path | None:
+    """Locate the newest local export file for a specific TMDB export kind, if present."""
+    prefix = EXPORT_PREFIXES.get(export_kind)
+    if not prefix:
+        raise ValueError(f"Unsupported TMDB export kind: {export_kind}")
+
+    db_candidate: Path | None = None
     if database_path is not None and database_path.is_file():
         conn = sqlite3.connect(database_path)
         try:
-            has_table = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'dashboard_state'"
+            has_snapshots = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'export_snapshots'"
             ).fetchone()
-            if has_table:
+            if has_snapshots:
                 row = conn.execute(
-                    "SELECT value FROM dashboard_state WHERE key = 'active_export_path'"
+                    "SELECT source_path FROM export_snapshots WHERE export_kind = ?",
+                    (export_kind,),
                 ).fetchone()
                 if row and Path(row[0]).is_file():
-                    return Path(row[0])
+                    db_candidate = Path(row[0])
+            if db_candidate is None and export_kind == ExportKind.MOVIE.value:
+                has_state = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'dashboard_state'"
+                ).fetchone()
+                if has_state:
+                    row = conn.execute(
+                        "SELECT value FROM dashboard_state WHERE key = 'active_export_path'"
+                    ).fetchone()
+                    if row and Path(row[0]).is_file():
+                        db_candidate = Path(row[0])
         except sqlite3.Error:
             pass
         finally:
             conn.close()
 
-    exports_dir = project_root / "data" / "exports"
+    if db_candidate is not None:
+        db_date = parse_export_date(db_candidate.name, export_kind)
+        if db_date is not None:
+            sibling_dirs = [db_candidate.parent]
+            if export_directory is not None and export_directory not in sibling_dirs:
+                sibling_dirs.append(export_directory)
+            newer_candidates: list[tuple[date, Path]] = []
+            for sdir in sibling_dirs:
+                if not sdir.is_dir():
+                    continue
+                for candidate in sdir.glob(f"{prefix}_*.json.gz"):
+                    parsed = parse_export_date(candidate.name, export_kind)
+                    if parsed is not None and parsed > db_date and candidate.is_file():
+                        newer_candidates.append((parsed, candidate))
+            if newer_candidates:
+                newer_candidates.sort(key=lambda item: item[0], reverse=True)
+                return newer_candidates[0][1]
+        return db_candidate
+
+    exports_dir = export_directory or (project_root / "data" / "exports")
     candidates: list[tuple[date, Path]] = []
-    for search_dir in (exports_dir, project_root):
+    search_dirs = [exports_dir]
+    if export_directory is None:
+        search_dirs.append(project_root)
+    for search_dir in search_dirs:
         if not search_dir.is_dir():
             continue
-        for candidate in search_dir.glob("movie_ids_*.json.gz"):
-            parsed = _parse_movie_export_date(candidate.name)
+        for candidate in search_dir.glob(f"{prefix}_*.json.gz"):
+            parsed = parse_export_date(candidate.name, export_kind)
             if parsed is not None and candidate.is_file():
                 candidates.append((parsed, candidate))
     if candidates:
         candidates.sort(key=lambda item: item[0], reverse=True)
         return candidates[0][1]
 
-    for unpacked_dir in sorted(project_root.glob("movie_ids_*.json"), reverse=True):
-        if unpacked_dir.is_dir():
-            inner = unpacked_dir / unpacked_dir.name
-            if inner.is_file():
-                return inner
-        elif unpacked_dir.is_file():
-            return unpacked_dir
+    if export_directory is None:
+        for unpacked_dir in sorted(project_root.glob(f"{prefix}_*.json"), reverse=True):
+            if unpacked_dir.is_dir():
+                inner = unpacked_dir / unpacked_dir.name
+                if inner.is_file():
+                    return inner
+            elif unpacked_dir.is_file():
+                return unpacked_dir
+    return None
 
-    return project_root / "data" / "exports" / f"movie_ids_{datetime.now(timezone.utc).date():%m_%d_%Y}.json.gz"
 
-
-def _parse_movie_export_date(filename: str) -> date | None:
-    try:
-        return datetime.strptime(filename, "movie_ids_%m_%d_%Y.json.gz").date()
-    except ValueError:
-        return None
+def discover_default_export(
+    project_root: Path,
+    database_path: Path | None = None,
+    export_directory: Path | None = None,
+) -> Path:
+    """Resolve the active or newest local TMDB movie export without hardcoded dates."""
+    found = discover_export_for_kind(
+        project_root, ExportKind.MOVIE.value, database_path, export_directory
+    )
+    if found is not None:
+        return found
+    base_dir = export_directory or (project_root / "data" / "exports")
+    return base_dir / f"movie_ids_{datetime.now(timezone.utc).date():%m_%d_%Y}.json.gz"
 
 
 def compare_movie_exports(

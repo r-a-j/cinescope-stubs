@@ -1,8 +1,10 @@
 import gzip
 import http.client
 import json
+import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -353,6 +355,155 @@ class DashboardServerTests(unittest.TestCase):
             self.assertTrue(observed_stop.wait(2))
 
         self.assertEqual(self.server.ingestion_snapshot()["status"], "stopped")
+
+    def test_rejects_invalid_media_type(self) -> None:
+        request = Request(
+            f"{self.base_url}/api/ingestion/start",
+            data=json.dumps({"mediaType": "person", "all": True}).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Origin": self.base_url,
+            },
+            method="POST",
+        )
+        with self.assertRaises(HTTPError) as response:
+            urlopen(request, timeout=3)
+        self.assertEqual(response.exception.code, 400)
+
+    def test_all_media_ingestion_enriches_tv_and_movies_without_limits(self) -> None:
+        export_dir = Path(self.temp_dir.name) / "all_exports"
+        export_dir.mkdir(parents=True, exist_ok=True)
+        movie_export = export_dir / "movie_ids_04_21_2026.json.gz"
+        tv_export = export_dir / "tv_series_ids_04_21_2026.json.gz"
+
+        with gzip.open(movie_export, "wt", encoding="utf-8") as handle:
+            handle.write(
+                json.dumps(
+                    {
+                        "id": 901,
+                        "original_title": "Indie Low Pop Film",
+                        "adult": False,
+                        "video": True,
+                        "popularity": 0.12,
+                    }
+                )
+                + "\n"
+            )
+        with gzip.open(tv_export, "wt", encoding="utf-8") as handle:
+            handle.write(
+                json.dumps(
+                    {
+                        "id": 902,
+                        "original_name": "Quiet Mini Series",
+                        "popularity": 0.05,
+                    }
+                )
+                + "\n"
+            )
+
+        self.server.export_directory = export_dir
+        self.server.export_path = movie_export
+        self.server.inventory_fingerprint = None
+
+        def fake_fetch(tmdb_id: int, language: str = "en-US") -> dict[str, object]:
+            if tmdb_id == 901:
+                return {
+                    "id": 901,
+                    "title": "Indie Low Pop Film",
+                    "original_title": "Indie Low Pop Film",
+                    "adult": False,
+                    "popularity": 0.12,
+                    "vote_average": 7.4,
+                    "vote_count": 20,
+                    "genres": [{"id": 18, "name": "Drama"}],
+                }
+            return {
+                "id": 902,
+                "name": "Quiet Mini Series",
+                "original_name": "Quiet Mini Series",
+                "adult": False,
+                "popularity": 0.05,
+                "vote_average": 8.1,
+                "vote_count": 15,
+                "genres": [{"id": 18, "name": "Drama"}],
+            }
+
+        with (
+            patch(
+                "recommender_clustering.dashboard.load_access_token",
+                return_value="fake-token",
+            ),
+            patch(
+                "recommender_clustering.tmdb_ingest.TmdbClient.fetch_movie",
+                side_effect=fake_fetch,
+            ),
+            patch(
+                "recommender_clustering.tmdb_ingest.TmdbClient.fetch_tv",
+                side_effect=fake_fetch,
+            ),
+        ):
+            start = Request(
+                f"{self.base_url}/api/ingestion/start",
+                data=json.dumps(
+                    {
+                        "mediaType": "all",
+                        "all": True,
+                        "strategy": "popularity",
+                        "excludeVideo": False,
+                        "requestsPerSecond": 40,
+                        "stopOnError": False,
+                    }
+                ).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Origin": self.base_url,
+                },
+                method="POST",
+            )
+            with urlopen(start, timeout=3) as response:
+                self.assertEqual(response.status, 202)
+                body = json.loads(response.read().decode("utf-8"))
+                self.assertEqual(body["mediaType"], "all")
+                self.assertEqual(body["mode"], "all")
+                self.assertIsNone(body["target"])
+
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                snap = self.server.ingestion_snapshot()
+                if snap["status"] not in {"running", "stopping"}:
+                    break
+                time.sleep(0.05)
+
+        snap = self.server.ingestion_snapshot()
+        self.assertEqual(snap["status"], "completed")
+        self.assertEqual(snap["targetMediaType"], "all")
+        self.assertEqual(snap["processed"], 2)
+        self.assertEqual(snap["stored"], 2)
+
+        conn = sqlite3.connect(self.database_path)
+        try:
+            stored_keys = {
+                (row[0], row[1])
+                for row in conn.execute(
+                    "SELECT media_type, tmdb_id FROM media_catalog WHERE tmdb_id IN (901, 902)"
+                ).fetchall()
+            }
+        finally:
+            conn.close()
+        self.assertEqual(stored_keys, {("movie", 901), ("tv", 902)})
+
+        with urlopen(f"{self.base_url}/api/overview", timeout=3) as response:
+            overview = json.loads(response.read().decode("utf-8"))
+        prog = overview["progress"]
+        self.assertEqual(prog["movies"]["total"], 1)
+        self.assertEqual(prog["movies"]["enriched"], 1)
+        self.assertEqual(prog["movies"]["percent"], 100.0)
+        self.assertEqual(prog["tv"]["total"], 1)
+        self.assertEqual(prog["tv"]["enriched"], 1)
+        self.assertEqual(prog["tv"]["percent"], 100.0)
+        self.assertEqual(prog["combined"]["total"], 2)
+        self.assertEqual(prog["combined"]["enriched"], 2)
+        self.assertEqual(prog["combined"]["percent"], 100.0)
 
 
 if __name__ == "__main__":
