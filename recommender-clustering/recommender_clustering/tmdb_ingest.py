@@ -410,9 +410,7 @@ def ingest_export(
         for tmdb_id in candidate_ids:
             if stop_event is not None and stop_event.is_set():
                 break
-            prev_status, prev_attempts, prev_error = store.get_status_detail(
-                tmdb_id, media_type=media_type
-            )
+            prev_status = store.get_status(tmdb_id, media_type=media_type)
             if prev_status in skipped_statuses:
                 has_cat = store.connection.execute(
                     "SELECT 1 FROM media_catalog WHERE media_type = ? AND tmdb_id = ?",
@@ -423,7 +421,7 @@ def ingest_export(
             elif prev_status is None:
                 # Heal unindexed row already present in media_catalog without re-requesting TMDB
                 has_cat = store.connection.execute(
-                    "SELECT 1 FROM media_catalog WHERE media_type = ? AND tmdb_id = ? AND COALESCE(adult, 0) = 0",
+                    "SELECT 1 FROM media_catalog WHERE media_type = ? AND tmdb_id = ? AND adult = 0",
                     (media_type, tmdb_id),
                 ).fetchone()
                 if has_cat is not None:
@@ -432,7 +430,6 @@ def ingest_export(
             if limit is not None and processed >= limit:
                 break
 
-            store.mark_status(tmdb_id, "fetching", media_type=media_type)
             processed += 1
             report_progress(tmdb_id)
             try:
@@ -443,9 +440,6 @@ def ingest_export(
                 )
                 consecutive_transport_failures = 0
             except IngestionStopped:
-                store.revert_unstarted_fetch(
-                    tmdb_id, prev_status, prev_attempts, prev_error, media_type=media_type
-                )
                 processed = max(succeeded + not_found + failed_count + rejected_count, processed - 1)
                 break
             except TmdbApiError as error:
@@ -527,6 +521,8 @@ def ingest_export(
                     ) from error
                 continue
             succeeded += 1
+            if succeeded % 1000 == 0:
+                store.checkpoint_wal_passive()
             report_progress(tmdb_id)
     finally:
         if stats_out is not None:
@@ -558,10 +554,6 @@ def _enrich_candidate_pairs(
     for media_type, tmdb_id in candidates:
         if stop_event is not None and stop_event.is_set():
             break
-        prev_status, prev_attempts, prev_error = store.get_status_detail(
-            tmdb_id, media_type=media_type
-        )
-        store.mark_status(tmdb_id, "fetching", media_type=media_type)
         processed += 1
         if progress_callback is not None:
             progress_callback(processed, stored_movies + stored_tv, not_found, tmdb_id, media_type)
@@ -574,9 +566,6 @@ def _enrich_candidate_pairs(
             )
             consecutive_transport_failures = 0
         except IngestionStopped:
-            store.revert_unstarted_fetch(
-                tmdb_id, prev_status, prev_attempts, prev_error, media_type=media_type
-            )
             processed = max(0, processed - 1)
             break
         except TmdbApiError as error:
@@ -635,6 +624,8 @@ def _enrich_candidate_pairs(
             failed += 1
             continue
 
+        if (stored_movies + stored_tv) % 1000 == 0:
+            store.checkpoint_wal_passive()
         if progress_callback is not None:
             progress_callback(processed, stored_movies + stored_tv, not_found, tmdb_id, media_type)
 

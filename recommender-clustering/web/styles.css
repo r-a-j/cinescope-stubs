@@ -442,15 +442,72 @@ select option { background: #171717; color: #ffffff; }
 .cluster-toolbar { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 18px 12px; align-items: center; }
 .cluster-toolbar select { height: 31px; font-size: 10.5px; }
 .compact-primary { width: auto !important; min-height: 31px !important; padding: 0 12px !important; gap: 7px; }
+.compact-secondary { min-height: 31px; padding: 0 9px; font-size: 9px; }
 .galaxy-stage {
   position: relative;
   margin: 0 18px 12px;
-  border: 1px solid #2c2c2c;
-  border-radius: 8px;
-  background: radial-gradient(circle at 50% 50%, #141118 0%, #09090b 75%, #050505 100%);
+  min-height: 480px;
+  border: 1px solid #34313e;
+  border-radius: 10px;
+  background:
+    radial-gradient(ellipse at 50% 44%, rgba(84, 55, 119, .23), transparent 49%),
+    radial-gradient(ellipse at 50% 55%, #101018 0%, #08090d 63%, #040507 100%);
+  box-shadow: inset 0 0 90px rgba(80, 52, 126, .12), 0 12px 42px rgba(0, 0, 0, .28);
   overflow: hidden;
 }
-#cluster-canvas { display: block; width: 100%; height: 390px; cursor: crosshair; }
+.galaxy-stage::before,
+.galaxy-stage::after { content: ""; position: absolute; inset: 0; pointer-events: none; }
+.galaxy-stage::before {
+  opacity: .43;
+  background-image:
+    radial-gradient(1px 1px at 11% 22%, #d9d4ff 98%, transparent),
+    radial-gradient(1px 1px at 79% 19%, #fff 98%, transparent),
+    radial-gradient(1px 1px at 28% 71%, #a9c8ff 98%, transparent),
+    radial-gradient(1px 1px at 90% 62%, #fff 98%, transparent),
+    radial-gradient(1px 1px at 61% 83%, #f1c8b3 98%, transparent),
+    radial-gradient(1px 1px at 43% 17%, #fff 98%, transparent),
+    radial-gradient(1px 1px at 7% 84%, #a9c8ff 98%, transparent);
+  background-size: 370px 270px;
+}
+.galaxy-stage::after {
+  inset: 12% 21%;
+  border: 1px solid rgba(153, 126, 201, .09);
+  border-radius: 50%;
+  transform: perspective(520px) rotateX(66deg) rotateZ(-13deg);
+  box-shadow: 0 0 28px rgba(127, 92, 176, .08), inset 0 0 28px rgba(127, 92, 176, .06);
+}
+#cluster-canvas {
+  position: relative;
+  z-index: 1;
+  display: block;
+  width: 100%;
+  height: min(68vh, 680px);
+  min-height: 480px;
+  cursor: grab;
+  touch-action: none;
+}
+#cluster-canvas.is-dragging { cursor: grabbing; }
+.galaxy-hud {
+  position: absolute;
+  z-index: 3;
+  top: 13px;
+  left: 14px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  pointer-events: none;
+}
+.galaxy-hud span {
+  padding: 5px 8px;
+  border: 1px solid rgba(166, 152, 199, .2);
+  border-radius: 20px;
+  background: rgba(8, 9, 14, .72);
+  color: #bcb8ca;
+  font: 8px var(--mono);
+  letter-spacing: .07em;
+  backdrop-filter: blur(7px);
+}
+.galaxy-hud #galaxy-point-count { color: #f0d99b; border-color: rgba(245, 197, 24, .24); }
 .galaxy-tooltip {
   position: absolute;
   pointer-events: none;
@@ -468,12 +525,13 @@ select option { background: #171717; color: #ffffff; }
 .galaxy-tooltip small { display: block; margin-top: 2px; color: #bbbbbb; font-size: 9px; }
 .galaxy-legend-hint {
   position: absolute;
+  z-index: 3;
   right: 10px;
   bottom: 8px;
   padding: 3px 7px;
   border-radius: 4px;
-  background: rgba(10, 10, 10, .78);
-  color: #9c9c9c;
+  background: rgba(10, 10, 14, .82);
+  color: #b2afbf;
   font: 8.5px var(--mono);
 }
 .cluster-pills { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 18px 16px; max-height: 132px; overflow-y: auto; }
@@ -1160,4 +1218,64 @@ select option { background: #171717; color: #ffffff; }
   .footer { gap: 12px; flex-direction: column; }
   .topbar { height: 53px; }
   .connection-pill { font-size: 0; }
+}
+
+.galaxy-tooltip {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: 288px;
+  padding: 8px 10px;
+  pointer-events: none;
+}
+
+.galaxy-tooltip[hidden] {
+  display: none;
+}
+
+.galaxy-tooltip-poster-wrap {
+  flex: 0 0 42px;
+  width: 42px;
+  height: 62px;
+  border-radius: 4px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.galaxy-tooltip-poster {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.galaxy-tooltip-poster-empty {
+  font-size: 11px;
+  font-weight: 700;
+  color: rgba(255, 255, 255, 0.45);
+  letter-spacing: 0.05em;
+}
+
+.galaxy-tooltip-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.galaxy-tooltip-copy strong {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.galaxy-tooltip-cluster {
+  opacity: 0.78;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }

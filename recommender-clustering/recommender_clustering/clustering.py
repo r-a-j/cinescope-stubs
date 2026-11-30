@@ -1,4 +1,4 @@
-"""Multi-view feature engineering, UMAP 2D manifold projection, and HDBSCAN/K-Means clustering.
+"""Multi-view feature engineering, UMAP 3D manifold projection, and clustering.
 
 Builds a unified dense feature space over Movies and TV Series combining:
 1. Semantic Synopsis & Review LSA (`TfidfVectorizer` word/bigram -> `TruncatedSVD`)
@@ -6,7 +6,7 @@ Builds a unified dense feature space over Movies and TV Series combining:
    `collections`, `tv_networks`, `directors/creators`, `lead cast`, `language` & `era`)
 3. Bayesian Quality & Popularity priors
 
-Persists cluster summaries to `cluster_runs` and per-title 2D coordinates + micro-cluster
+Persists cluster summaries to `cluster_runs` and per-title 3D coordinates + micro-cluster
 assignments to `media_clusters`.
 """
 
@@ -149,8 +149,21 @@ class CatalogFeatureSpace:
 
 
 _FEATURE_SPACE_LOCK = threading.Lock()
+_FEATURE_SPACE_BUILD_LOCK = threading.Lock()
 _FEATURE_SPACE_CACHE: OrderedDict[tuple[Any, ...], CatalogFeatureSpace] = OrderedDict()
 _MAX_CACHE_ENTRIES = 4
+
+
+def _read_catalog_revision(connection: sqlite3.Connection) -> str:
+    row = connection.execute(
+        "SELECT value FROM dashboard_state WHERE key = 'cluster_catalog_revision'"
+    ).fetchone()
+    if row is not None and row[0] is not None:
+        return str(row[0])
+    cat_sig = connection.execute(
+        "SELECT COUNT(*), MAX(fetched_at) FROM media_catalog WHERE tmdb_active = 1 AND adult = 0"
+    ).fetchone()
+    return f"{cat_sig[0] if cat_sig else 0}:{cat_sig[1] if cat_sig else ''}"
 
 
 def get_cached_feature_space(
@@ -161,30 +174,33 @@ def get_cached_feature_space(
     include_user_id: str | None = "local",
     max_items: int = 25_000,
 ) -> CatalogFeatureSpace:
-    """Return a cached CatalogFeatureSpace invalidated automatically whenever catalog/library rows change."""
+    """Return a cached CatalogFeatureSpace with O(1) revision checks and single-flight builds."""
     db_row = connection.execute("PRAGMA database_list").fetchone()
     db_id = db_row[2] if db_row and len(db_row) > 2 and db_row[2] else id(connection)
-    cat_sig = connection.execute(
-        "SELECT COUNT(*), MAX(fetched_at) FROM media_catalog WHERE tmdb_active = 1 AND COALESCE(adult, 0) = 0"
-    ).fetchone()
-    uml_sig = connection.execute(
-        "SELECT COUNT(*), MAX(updated_at) FROM user_media_library WHERE COALESCE(is_adult, 0) = 0"
-    ).fetchone()
-    ev_cnt = connection.execute("SELECT COUNT(*) FROM interaction_events").fetchone()[0]
-    rev_cnt = connection.execute("SELECT COUNT(*) FROM media_reviews").fetchone()[0]
+    catalog_rev = _read_catalog_revision(connection)
+    uml_sig = (
+        connection.execute(
+            """
+            SELECT COUNT(*), MAX(updated_at)
+            FROM user_media_library
+            WHERE user_id = ? AND COALESCE(is_adult, 0) = 0
+            """,
+            (include_user_id,),
+        ).fetchone()
+        if include_user_id
+        else (0, None)
+    )
     cache_key = (
         db_id,
         media_filter,
         bool(ds_only),
         include_user_id,
         int(max_items),
-        cat_sig[0] if cat_sig else 0,
-        cat_sig[1] if cat_sig else None,
+        catalog_rev,
         uml_sig[0] if uml_sig else 0,
         uml_sig[1] if uml_sig else None,
-        ev_cnt,
-        rev_cnt,
     )
+
     if db_row and db_row[2]:
         with _FEATURE_SPACE_LOCK:
             cached = _FEATURE_SPACE_CACHE.get(cache_key)
@@ -192,20 +208,37 @@ def get_cached_feature_space(
                 _FEATURE_SPACE_CACHE.move_to_end(cache_key)
                 return cached
 
-    built = build_catalog_feature_space(
-        connection,
-        media_filter=media_filter,
-        ds_only=ds_only,
-        include_user_id=include_user_id,
-        max_items=max_items,
-    )
-    if db_row and db_row[2]:
-        with _FEATURE_SPACE_LOCK:
-            _FEATURE_SPACE_CACHE[cache_key] = built
-            _FEATURE_SPACE_CACHE.move_to_end(cache_key)
-            while len(_FEATURE_SPACE_CACHE) > _MAX_CACHE_ENTRIES:
-                _FEATURE_SPACE_CACHE.popitem(last=False)
-    return built
+    with _FEATURE_SPACE_BUILD_LOCK:
+        if db_row and db_row[2]:
+            with _FEATURE_SPACE_LOCK:
+                cached = _FEATURE_SPACE_CACHE.get(cache_key)
+                if cached is not None:
+                    _FEATURE_SPACE_CACHE.move_to_end(cache_key)
+                    return cached
+
+        query_only = bool(connection.execute("PRAGMA query_only").fetchone()[0])
+        if query_only:
+            # Read-only database URIs still allow temporary staging tables used by the feature loader.
+            connection.execute("PRAGMA query_only = OFF")
+        try:
+            built = build_catalog_feature_space(
+                connection,
+                media_filter=media_filter,
+                ds_only=ds_only,
+                include_user_id=include_user_id,
+                max_items=max_items,
+            )
+        finally:
+            if query_only:
+                connection.execute("PRAGMA query_only = ON")
+
+        if db_row and db_row[2]:
+            with _FEATURE_SPACE_LOCK:
+                _FEATURE_SPACE_CACHE[cache_key] = built
+                _FEATURE_SPACE_CACHE.move_to_end(cache_key)
+                while len(_FEATURE_SPACE_CACHE) > _MAX_CACHE_ENTRIES:
+                    _FEATURE_SPACE_CACHE.popitem(last=False)
+        return built
 
 
 def build_catalog_feature_space(
@@ -214,57 +247,78 @@ def build_catalog_feature_space(
     media_filter: str = "all",
     ds_only: bool = True,
     include_user_id: str | None = "local",
-    max_items: int = 25_000,
+    max_items: int | None = 25_000,
 ) -> CatalogFeatureSpace:
-    """Load catalog items and construct multi-view L2-normalized feature embeddings."""
-    type_clause = (
-        "AND m.media_type = ?" if media_filter in {"movie", "tv"} else ""
-    )
+    """Load catalog items via covering indexes and construct multi-view L2-normalized embeddings."""
+    type_clause = "AND m.media_type = ?" if media_filter in {"movie", "tv"} else ""
+    elig_clause = "AND m.ds_eligible = 1" if ds_only else ""
+
     params: list[Any] = []
     if media_filter in {"movie", "tv"}:
         params.append(media_filter)
 
-    if ds_only:
-        if include_user_id:
-            elig_clause = """
-                AND (
-                    m.ds_eligible = 1
-                    OR (
-                        COALESCE(m.adult, 0) = 0
-                        AND COALESCE(m.video, 0) = 0
-                        AND EXISTS (
-                            SELECT 1 FROM user_media_library uml
-                            WHERE uml.user_id = ?
-                              AND uml.media_type = m.media_type
-                              AND uml.tmdb_id = m.tmdb_id
-                        )
-                    )
-                )
-            """
-            params.append(include_user_id)
-        else:
-            elig_clause = "AND m.ds_eligible = 1"
-    else:
-        elig_clause = "AND COALESCE(m.video, 0) = 0"
+    order_clause = (
+        "ORDER BY m.popularity DESC, m.tmdb_id ASC"
+        if max_items is not None
+        else "ORDER BY m.media_type ASC, m.tmdb_id ASC"
+    )
+    limit_clause = ""
+    if max_items is not None:
+        params.append(int(max_items))
+        limit_clause = "LIMIT ?"
 
-    params.append(int(max_items))
-    rows = connection.execute(
-        f"""
-        SELECT
-            m.media_type, m.tmdb_id, m.title, m.original_title, m.tagline, m.overview,
-            m.release_date, m.runtime_minutes, m.original_language,
-            m.popularity, m.vote_average, m.vote_count, m.weighted_rating,
-            m.poster_path, m.collection_id, m.collection_name, m.adult, m.ds_eligible
-        FROM media_catalog m
-        WHERE m.tmdb_active = 1
-          AND COALESCE(m.adult, 0) = 0
-          {type_clause}
-          {elig_clause}
-        ORDER BY COALESCE(m.popularity, 0) DESC, m.tmdb_id ASC
-        LIMIT ?
-        """,
-        params,
-    ).fetchall()
+    select_cols = """
+        m.media_type, m.tmdb_id, m.title, m.original_title, m.tagline, m.overview,
+        m.release_date, m.runtime_minutes, m.original_language,
+        m.popularity, m.vote_average, m.vote_count, m.weighted_rating,
+        m.poster_path, m.collection_id, m.collection_name, m.adult, m.ds_eligible
+    """
+
+    rows = list(
+        connection.execute(
+            f"""
+            SELECT {select_cols}
+            FROM media_catalog m
+            WHERE m.tmdb_active = 1
+              AND m.adult = 0
+              {type_clause}
+              {elig_clause}
+            {order_clause}
+            {limit_clause}
+            """,
+            params,
+        ).fetchall()
+    )
+
+    # Always merge the active user's enriched library items via a tiny indexed join
+    # instead of putting `OR EXISTS (...)` into the main 2M-row query.
+    if include_user_id:
+        seen_keys = {(r[0], int(r[1])) for r in rows}
+        user_params: list[Any] = [include_user_id]
+        user_type_clause = ""
+        if media_filter in {"movie", "tv"}:
+            user_type_clause = "AND uml.media_type = ?"
+            user_params.append(media_filter)
+        user_rows = connection.execute(
+            f"""
+            SELECT {select_cols}
+            FROM user_media_library uml
+            JOIN media_catalog m
+              ON m.media_type = uml.media_type AND m.tmdb_id = uml.tmdb_id
+            WHERE uml.user_id = ?
+              AND COALESCE(uml.is_adult, 0) = 0
+              AND m.tmdb_active = 1
+              AND m.adult = 0
+              AND COALESCE(m.video, 0) = 0
+              {user_type_clause}
+            """,
+            user_params,
+        ).fetchall()
+        for urow in user_rows:
+            ukey = (urow[0], int(urow[1]))
+            if ukey not in seen_keys:
+                seen_keys.add(ukey)
+                rows.append(urow)
 
     if not rows:
         return CatalogFeatureSpace(
@@ -336,11 +390,28 @@ def build_catalog_feature_space(
             text_weight=0.45,
         )
 
+    connection.execute("DROP TABLE IF EXISTS temp.cluster_feature_keys")
+    connection.execute(
+        """
+        CREATE TEMP TABLE cluster_feature_keys (
+            media_type TEXT NOT NULL,
+            tmdb_id INTEGER NOT NULL,
+            PRIMARY KEY (media_type, tmdb_id)
+        )
+        """
+    )
+    connection.executemany(
+        "INSERT INTO temp.cluster_feature_keys (media_type, tmdb_id) VALUES (?, ?)",
+        key_to_index,
+    )
+
     # Batch-load genres
     for mtype, tid, gid, gname in connection.execute(
         """
         SELECT mg.media_type, mg.tmdb_id, g.id, g.name
         FROM media_genres mg
+        JOIN temp.cluster_feature_keys fk
+          ON fk.media_type = mg.media_type AND fk.tmdb_id = mg.tmdb_id
         JOIN genres g ON g.id = mg.genre_id
         ORDER BY g.name
         """
@@ -355,6 +426,8 @@ def build_catalog_feature_space(
         """
         SELECT mk.media_type, mk.tmdb_id, k.name
         FROM media_keywords mk
+        JOIN temp.cluster_feature_keys fk
+          ON fk.media_type = mk.media_type AND fk.tmdb_id = mk.tmdb_id
         JOIN keywords k ON k.id = mk.keyword_id
         """
     ):
@@ -368,6 +441,8 @@ def build_catalog_feature_space(
         SELECT mc.media_type, mc.tmdb_id, mc.credit_type, mc.job, mc.billing_order,
                p.id, p.name
         FROM media_credits mc
+        JOIN temp.cluster_feature_keys fk
+          ON fk.media_type = mc.media_type AND fk.tmdb_id = mc.tmdb_id
         JOIN people p ON p.id = mc.person_id
         WHERE (mc.credit_type = 'crew' AND mc.job IN ('Director', 'Creator', 'Screenplay', 'Writer', 'Original Music Composer'))
            OR (mc.credit_type = 'cast' AND COALESCE(mc.billing_order, 99) < 6)
@@ -393,6 +468,8 @@ def build_catalog_feature_space(
             """
             SELECT mn.media_type, mn.tmdb_id, tn.name
             FROM media_networks mn
+            JOIN temp.cluster_feature_keys fk
+              ON fk.media_type = mn.media_type AND fk.tmdb_id = mn.tmdb_id
             JOIN tv_networks tn ON tn.id = mn.network_id
             """
         ):
@@ -403,12 +480,18 @@ def build_catalog_feature_space(
     # Batch-load 1 concise review snippet per item to enrich sparse synopses
     seen_review_item: set[tuple[str, int]] = set()
     for mtype, tid, content in connection.execute(
-        "SELECT media_type, tmdb_id, SUBSTR(content, 1, 360) FROM media_reviews"
+        """
+        SELECT mr.media_type, mr.tmdb_id, SUBSTR(mr.content, 1, 360)
+        FROM media_reviews mr
+        JOIN temp.cluster_feature_keys fk
+          ON fk.media_type = mr.media_type AND fk.tmdb_id = mr.tmdb_id
+        """
     ):
         key = (mtype, tid)
         if key not in seen_review_item and key in key_to_index:
             seen_review_item.add(key)
             raw_synopses[key_to_index[key]] += f" {content}"
+    connection.execute("DROP TABLE temp.cluster_feature_keys")
 
     # Build structured pipe-delimited tokens per item
     tag_docs: list[str] = []
@@ -419,7 +502,6 @@ def build_catalog_feature_space(
             f"langfam:{_lang_family(item.original_language)}",
             f"era:{_decade_bucket(item.release_date)}",
         ]
-        # Enrich keywords in semantic text as well so text search catches thematic keywords!
         if item.keywords:
             raw_synopses[item.index] += " " + " ".join(item.keywords[:15])
 
@@ -427,7 +509,7 @@ def build_catalog_feature_space(
             g_slug = g.lower()
             tokens.append(f"genre:{g_slug}")
             if g not in GENERIC_LABEL_GENRES:
-                tokens.append(f"genre:{g_slug}")  # Double weight on non-generic genres
+                tokens.append(f"genre:{g_slug}")
 
         sorted_g = sorted(set(item.genres))
         for i in range(len(sorted_g)):
@@ -469,12 +551,13 @@ def build_catalog_feature_space(
         text_tfidf = sparse.csr_matrix((n_items, 1), dtype=np.float32)
         text_vec = None
 
-    # 2. Structured Tag TF-IDF
+    # 2. Structured Tag TF-IDF (capped vocabulary for 2M-scale safety)
     tag_vec = TfidfVectorizer(
         token_pattern=r"[^|]+",
         lowercase=True,
         sublinear_tf=True,
-        min_df=1,
+        min_df=1 if n_items < 100 else 2,
+        max_features=25_000,
         dtype=np.float32,
     )
     tag_tfidf = tag_vec.fit_transform(tag_docs)
@@ -535,25 +618,23 @@ def build_catalog_feature_space(
     )
 
 
-def _project_2d(embeddings: np.ndarray) -> np.ndarray:
-    """Project unit-normalized embeddings into [-1, 1] 2D coordinates using UMAP (or SVD on tiny sets)."""
+def _project_3d(embeddings: np.ndarray) -> np.ndarray:
+    """Project embeddings with UMAP up to 30k rows and scalable SVD beyond that."""
     n_samples = embeddings.shape[0]
     if n_samples == 0:
-        return np.zeros((0, 2), dtype=np.float32)
+        return np.zeros((0, 3), dtype=np.float32)
     if n_samples == 1:
-        return np.zeros((1, 2), dtype=np.float32)
+        return np.zeros((1, 3), dtype=np.float32)
 
     coords: np.ndarray | None = None
-    if n_samples >= 20:
+    if 20 <= n_samples <= 30_000:
         try:
             import umap  # type: ignore
-
-            n_neighbors = max(4, min(18, n_samples // 4))
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", FutureWarning)
                 reducer = umap.UMAP(
-                    n_components=2,
-                    n_neighbors=n_neighbors,
+                    n_components=3,
+                    n_neighbors=min(18, n_samples - 1),
                     min_dist=0.14,
                     metric="cosine",
                     init="spectral" if n_samples >= 35 else "random",
@@ -561,19 +642,18 @@ def _project_2d(embeddings: np.ndarray) -> np.ndarray:
                     n_jobs=1,
                 )
                 coords = np.asarray(reducer.fit_transform(embeddings), dtype=np.float32)
-        except Exception:
+        except ImportError:
             coords = None
 
     if coords is None:
-        if embeddings.shape[1] >= 2 and n_samples >= 3:
-            svd2 = TruncatedSVD(n_components=2, random_state=42)
-            coords = svd2.fit_transform(embeddings).astype(np.float32)
+        components = min(3, embeddings.shape[1], n_samples - 1)
+        if components >= 1:
+            svd3 = TruncatedSVD(n_components=components, random_state=42)
+            reduced = svd3.fit_transform(embeddings).astype(np.float32)
+            coords = np.pad(reduced, ((0, 0), (0, 3 - components)))
         else:
-            coords = np.column_stack(
-                [embeddings[:, 0], np.zeros(n_samples, dtype=np.float32)]
-            ).astype(np.float32)
+            coords = np.zeros((n_samples, 3), dtype=np.float32)
 
-    # Normalize coordinates cleanly into [-1.0, 1.0] for responsive Canvas rendering
     mins = coords.min(axis=0)
     maxs = coords.max(axis=0)
     spans = np.where((maxs - mins) > 1e-6, maxs - mins, 1.0)
@@ -608,7 +688,6 @@ def _generate_cluster_label(
         for kw in set(it.keywords):
             kw_counts[kw] += 1
 
-    # Rank keywords by TF-IDF lift over the full catalog
     scored_kws: list[tuple[float, str]] = []
     for kw, cnt in kw_counts.items():
         if cnt < 2 and size >= 6:
@@ -626,7 +705,6 @@ def _generate_cluster_label(
     top_genres = (non_generic_genres + [g for g, _ in genre_counts.most_common()])[:3]
     top_genres = list(dict.fromkeys(top_genres))[:3]
 
-    # Regional cinema prefix if strongly concentrated in non-English language
     lang_prefix = ""
     if lang_counts:
         dom_lang, dom_cnt = lang_counts.most_common(1)[0]
@@ -677,27 +755,36 @@ def run_catalog_clustering(
     min_cluster_size: int = 18,
     assign_outliers: bool = True,
     ds_only: bool = True,
+    max_items: int = 100_000,
+    include_user_id: str | None = None,
     write_lock: threading.Lock | None = None,
 ) -> dict[str, Any]:
-    """Execute full multi-view clustering + 2D UMAP projection and persist to SQLite."""
+    """Cluster top DS-eligible active non-adult titles and persist their 3D projection."""
     if media_filter not in {"all", "movie", "tv"}:
         raise ValueError("media_filter must be 'all', 'movie', or 'tv'")
     if algorithm not in {"hdbscan", "kmeans"}:
         raise ValueError("algorithm must be 'hdbscan' or 'kmeans'")
 
     store = database_path_or_store
+    revision_row = store.connection.execute(
+        "SELECT value FROM dashboard_state WHERE key = 'cluster_catalog_revision'"
+    ).fetchone()
+    catalog_revision = str(revision_row[0]) if revision_row else "0"
     space = build_catalog_feature_space(
-        store.connection, media_filter=media_filter, ds_only=ds_only
+        store.connection,
+        media_filter=media_filter,
+        ds_only=ds_only,
+        include_user_id=include_user_id,
+        max_items=max_items,
     )
     n_items = len(space.items)
     if n_items < 3:
         raise ValueError(
-            "Need at least 3 DS-eligible catalog items in media_catalog to run clustering."
+            "Need at least 3 active, non-adult catalog titles to build the cluster map."
         )
 
-    coords_2d = _project_2d(space.embeddings)
+    coords_3d = _project_3d(space.embeddings)
 
-    # Project to compact manifold (12D) before density clustering to avoid curse of dimensionality
     if n_items >= 25 and space.embeddings.shape[1] > 14:
         svd_cluster = TruncatedSVD(
             n_components=min(14, n_items - 2, space.embeddings.shape[1] - 1),
@@ -710,7 +797,8 @@ def run_catalog_clustering(
     probs = np.ones(n_items, dtype=np.float32)
     raw_noise_count = 0
 
-    if algorithm == "hdbscan" and n_items >= 8:
+    use_large_catalog_clustering = algorithm == "hdbscan" and n_items > 30_000
+    if algorithm == "hdbscan" and n_items >= 8 and not use_large_catalog_clustering:
         eff_min_size = max(3, min(int(min_cluster_size), max(3, n_items // 4)))
         eff_min_samples = max(2, min(8, eff_min_size // 2))
         clusterer = HDBSCAN(
@@ -727,7 +815,6 @@ def run_catalog_clustering(
         unique_clusters = sorted(c for c in set(labels.tolist()) if c >= 0)
         raw_noise_count = int(np.sum(labels == -1))
 
-        # Fallback to K-Means if density was completely flat (<2 clusters discovered)
         if len(unique_clusters) < 2:
             eff_k = max(2, min(int(n_clusters), max(2, int(math.sqrt(n_items)))))
             km = KMeans(n_clusters=eff_k, n_init=10, random_state=42)
@@ -735,7 +822,6 @@ def run_catalog_clustering(
             probs = np.ones(n_items, dtype=np.float32)
             raw_noise_count = 0
         elif assign_outliers and raw_noise_count > 0:
-            # Soft-assign HDBSCAN outliers to their nearest discovered micro-cluster centroid
             centroids = np.vstack(
                 [
                     normalize(cluster_space[labels == cid].mean(axis=0, keepdims=True))[0]
@@ -750,7 +836,13 @@ def run_catalog_clustering(
             labels[outlier_mask] = reassigned_ids
             probs[outlier_mask] = np.clip(best_sim * 0.75, 0.15, 0.85).astype(np.float32)
     else:
-        eff_k = max(2, min(int(n_clusters), n_items - 1))
+        if use_large_catalog_clustering:
+            eff_k = max(
+                int(n_clusters),
+                min(96, max(24, int(math.sqrt(n_items) / 3))),
+            )
+        else:
+            eff_k = max(2, min(int(n_clusters), n_items - 1))
         if n_items > 4000:
             km = MiniBatchKMeans(n_clusters=eff_k, random_state=42, batch_size=1024, n_init=5)
         else:
@@ -783,9 +875,9 @@ def run_catalog_clustering(
         for kw in set(it.keywords):
             global_kw_freq[kw] += 1
 
-    # Re-number cluster IDs cleanly by descending cluster size (0 = largest cluster)
-    raw_cids = sorted((c for c in set(labels.tolist()) if c >= 0))
-    raw_cids.sort(key=lambda cid: int(np.sum(labels == cid)), reverse=True)
+    raw_cids = sorted(c for c in set(labels.tolist()) if c >= 0)
+    cluster_sizes = np.bincount(labels[labels >= 0])
+    raw_cids.sort(key=lambda cid: int(cluster_sizes[cid]), reverse=True)
     cid_remap = {old_cid: new_idx for new_idx, old_cid in enumerate(raw_cids)}
 
     remapped_labels = np.array(
@@ -795,24 +887,29 @@ def run_catalog_clustering(
     used_labels: set[str] = set()
     cluster_summaries: list[dict[str, Any]] = []
     cluster_label_map: dict[int, str] = {-1: "Unclustered Outliers"}
+    cluster_members: list[list[int]] = [[] for _ in raw_cids]
+    for item_index, cluster_id in enumerate(remapped_labels):
+        if cluster_id >= 0:
+            cluster_members[int(cluster_id)].append(item_index)
 
     for new_cid in range(len(raw_cids)):
-        member_indices = np.where(remapped_labels == new_cid)[0].tolist()
+        member_indices = cluster_members[new_cid]
         member_items = [space.items[i] for i in member_indices]
         label, top_genres, top_kws = _generate_cluster_label(
             member_items, global_kw_freq, n_items, used_labels
         )
         cluster_label_map[new_cid] = label
 
-        # Top exemplar titles ranked by weighted_rating * log(popularity)
         exemplars = sorted(
             member_items,
             key=lambda m: m.weighted_rating * math.log1p(max(1.0, m.popularity)),
             reverse=True,
         )[:5]
         lang_dist = Counter(m.original_language for m in member_items).most_common(3)
-        cx = float(np.mean(coords_2d[member_indices, 0]))
-        cy = float(np.mean(coords_2d[member_indices, 1]))
+        cx, cy, cz = (
+            float(value)
+            for value in np.mean(coords_3d[member_indices], axis=0)
+        )
         avg_wr = round(float(np.mean([m.weighted_rating for m in member_items])), 2)
 
         cluster_summaries.append(
@@ -837,6 +934,7 @@ def run_catalog_clustering(
                 ],
                 "centroidX": round(cx, 4),
                 "centroidY": round(cy, 4),
+                "centroidZ": round(cz, 4),
             }
         )
 
@@ -849,16 +947,14 @@ def run_catalog_clustering(
         "minClusterSize": min_cluster_size,
         "assignOutliers": assign_outliers,
         "dsOnly": ds_only,
+        "maxItems": max_items,
+        "effectiveAlgorithm": (
+            "minibatch_kmeans" if use_large_catalog_clustering else algorithm
+        ),
     }
 
     def _persist_clusters() -> None:
         with store.connection:
-            existing_keys = {
-                (r[0], int(r[1]))
-                for r in store.connection.execute(
-                    "SELECT media_type, tmdb_id FROM media_catalog WHERE COALESCE(adult, 0) = 0"
-                )
-            }
             valid_rows = [
                 (
                     run_id,
@@ -867,11 +963,11 @@ def run_catalog_clustering(
                     int(remapped_labels[i]),
                     cluster_label_map.get(int(remapped_labels[i]), "Unclustered"),
                     round(float(probs[i]), 4),
-                    float(coords_2d[i, 0]),
-                    float(coords_2d[i, 1]),
+                    float(coords_3d[i, 0]),
+                    float(coords_3d[i, 1]),
+                    float(coords_3d[i, 2]),
                 )
                 for i in range(n_items)
-                if (space.items[i].media_type, space.items[i].tmdb_id) in existing_keys
             ]
             store.connection.execute(
                 """
@@ -883,7 +979,7 @@ def run_catalog_clustering(
                 (
                     run_id,
                     media_filter,
-                    algorithm,
+                    params_obj["effectiveAlgorithm"],
                     len(valid_rows),
                     len(cluster_summaries),
                     int(np.sum(remapped_labels == -1)),
@@ -903,18 +999,40 @@ def run_catalog_clustering(
                 """
                 INSERT INTO media_clusters (
                     run_id, media_type, tmdb_id, cluster_id, cluster_label,
-                    membership_prob, coord_x, coord_y
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    membership_prob, coord_x, coord_y, coord_z
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (media_type, tmdb_id) DO UPDATE SET
                     run_id = excluded.run_id,
                     cluster_id = excluded.cluster_id,
                     cluster_label = excluded.cluster_label,
                     membership_prob = excluded.membership_prob,
                     coord_x = excluded.coord_x,
-                    coord_y = excluded.coord_y
+                    coord_y = excluded.coord_y,
+                    coord_z = excluded.coord_z
                 """,
                 valid_rows,
             )
+            if hasattr(store, "_set_table_count"):
+                store._set_table_count(
+                    "media_clusters",
+                    store.connection.execute("SELECT COUNT(*) FROM media_clusters").fetchone()[0],
+                )
+                store._set_table_count(
+                    "cluster_runs",
+                    store.connection.execute("SELECT COUNT(*) FROM cluster_runs").fetchone()[0],
+                )
+            if media_filter == "all":
+                store.connection.execute(
+                    """
+                    UPDATE dashboard_state SET value = '0'
+                    WHERE key = 'cluster_projection_dirty'
+                      AND (
+                        SELECT value FROM dashboard_state
+                        WHERE key = 'cluster_catalog_revision'
+                      ) = ?
+                    """,
+                    (catalog_revision,),
+                )
 
     eff_lock = write_lock or getattr(store, "_write_lock", None)
     if eff_lock is not None:
@@ -927,7 +1045,7 @@ def run_catalog_clustering(
         "runId": run_id,
         "createdAt": created_at,
         "mediaFilter": media_filter,
-        "algorithm": algorithm,
+        "algorithm": params_obj["effectiveAlgorithm"],
         "itemCount": n_items,
         "clusterCount": len(cluster_summaries),
         "rawOutliersFound": raw_noise_count,
@@ -942,10 +1060,10 @@ def get_cluster_map_snapshot(
     *,
     media_filter: str = "all",
     cluster_id: int | None = None,
-    user_id: str = "local",
-    max_points: int = 2500,
+    user_id: str | None = None,
+    max_points: int = 150_000,
 ) -> dict[str, Any]:
-    """Read the latest persisted clustering run and 2D points for fast dashboard rendering."""
+    """Read persisted 3D points for the latest clustering run in compact columnar format."""
     run_row = connection.execute(
         """
         SELECT run_id, media_filter, algorithm, item_count, cluster_count,
@@ -955,11 +1073,22 @@ def get_cluster_map_snapshot(
         LIMIT 1
         """
     ).fetchone()
+    dirty_row = connection.execute(
+        "SELECT value FROM dashboard_state WHERE key = 'cluster_projection_dirty'"
+    ).fetchone()
+    projection_dirty = bool(dirty_row and dirty_row[0] == "1")
     if run_row is None:
-        return {"available": False, "run": None, "clusters": [], "points": []}
+        return {
+            "available": False,
+            "run": None,
+            "clusters": [],
+            "columns": None,
+            "points": [],
+            "projectionDirty": projection_dirty,
+        }
 
     clusters = json.loads(run_row[7]) if run_row[7] else []
-    conditions = ["COALESCE(c.adult, 0) = 0"]
+    conditions = ["c.adult = 0", "c.tmdb_active = 1"]
     params: list[Any] = []
     if media_filter in {"movie", "tv"}:
         conditions.append("mc.media_type = ?")
@@ -967,70 +1096,77 @@ def get_cluster_map_snapshot(
     if cluster_id is not None:
         conditions.append("mc.cluster_id = ?")
         params.append(int(cluster_id))
+    params.append(int(max_points))
 
     user_watched: set[tuple[str, int]] = set()
     user_watchlist: set[tuple[str, int]] = set()
-    for mtype, tid, lstate in connection.execute(
-        "SELECT media_type, tmdb_id, list_state FROM user_media_library WHERE user_id = ? AND COALESCE(is_adult, 0) = 0",
-        (user_id,),
-    ):
-        if lstate == "watched":
-            user_watched.add((mtype, int(tid)))
-        elif lstate == "watchlist":
-            user_watchlist.add((mtype, int(tid)))
+    if user_id:
+        for mtype, tid, lstate in connection.execute(
+            """
+            SELECT media_type, tmdb_id, list_state
+            FROM user_media_library
+            WHERE user_id = ? AND COALESCE(is_adult, 0) = 0
+            """,
+            (user_id,),
+        ):
+            if lstate == "watched":
+                user_watched.add((mtype, int(tid)))
+            elif lstate == "watchlist":
+                user_watchlist.add((mtype, int(tid)))
 
-    for mtype, tid, sig in connection.execute(
-        "SELECT media_type, tmdb_id, signal_type FROM interaction_events WHERE user_id = ?",
-        (user_id,),
-    ):
-        if sig in {"marked_watched", "liked"}:
-            user_watched.add((mtype, int(tid)))
-        elif sig == "watchlist_added" and (mtype, int(tid)) not in user_watched:
-            user_watchlist.add((mtype, int(tid)))
+        for mtype, tid, sig in connection.execute(
+            "SELECT media_type, tmdb_id, signal_type FROM interaction_events WHERE user_id = ?",
+            (user_id,),
+        ):
+            if sig in {"marked_watched", "liked"}:
+                user_watched.add((mtype, int(tid)))
+            elif sig == "watchlist_added" and (mtype, int(tid)) not in user_watched:
+                user_watchlist.add((mtype, int(tid)))
 
-    params.append(int(max_points))
     point_rows = connection.execute(
         f"""
         SELECT
-            mc.media_type, mc.tmdb_id, mc.cluster_id, mc.cluster_label,
-            mc.coord_x, mc.coord_y,
+            mc.media_type, mc.tmdb_id, mc.cluster_id,
+            mc.coord_x, mc.coord_y, mc.coord_z,
             c.title, SUBSTR(c.release_date, 1, 4) AS year,
-            c.weighted_rating, c.popularity, c.original_language, c.poster_path
+            c.weighted_rating, c.poster_path
         FROM media_clusters mc
         JOIN media_catalog c
           ON c.media_type = mc.media_type AND c.tmdb_id = mc.tmdb_id
         WHERE {' AND '.join(conditions)}
-        ORDER BY COALESCE(c.popularity, 0) DESC
+        ORDER BY c.popularity DESC
         LIMIT ?
         """,
         params,
     ).fetchall()
 
-    points = []
-    for r in point_rows:
-        key = (r[0], int(r[1]))
-        ustate = (
-            "watched"
-            if key in user_watched
-            else ("watchlist" if key in user_watchlist else None)
-        )
-        points.append(
-            {
-                "mediaType": r[0],
-                "tmdbId": int(r[1]),
-                "clusterId": int(r[2]),
-                "clusterLabel": r[3],
-                "x": round(float(r[4]), 4),
-                "y": round(float(r[5]), 4),
-                "title": r[6],
-                "year": r[7],
-                "weightedRating": r[8],
-                "popularity": r[9],
-                "language": r[10],
-                "posterPath": r[11],
-                "userState": ustate,
-            }
-        )
+    media_types: list[int] = []   # 0 = movie, 1 = tv
+    tmdb_ids: list[int] = []
+    cluster_ids: list[int] = []
+    xs: list[float] = []
+    ys: list[float] = []
+    zs: list[float] = []
+    titles: list[str] = []
+    years: list[str] = []
+    ratings: list[float | None] = []
+    poster_paths: list[str] = []
+    user_states: list[int] = []   # 0 = none, 1 = watched, 2 = watchlist
+
+    for mtype, tid, cid, x, y, z, title, year, wr, poster_path in point_rows:
+        tid_int = int(tid)
+        key = (mtype, tid_int)
+        ustate = 1 if key in user_watched else (2 if key in user_watchlist else 0)
+        media_types.append(1 if mtype == "tv" else 0)
+        tmdb_ids.append(tid_int)
+        cluster_ids.append(int(cid))
+        xs.append(round(float(x), 4))
+        ys.append(round(float(y), 4))
+        zs.append(round(float(z), 4))
+        titles.append(title or "")
+        years.append(year or "")
+        ratings.append(round(float(wr), 1) if wr is not None else None)
+        poster_paths.append(poster_path or "")
+        user_states.append(ustate)
 
     return {
         "available": True,
@@ -1045,5 +1181,19 @@ def get_cluster_map_snapshot(
             "createdAt": run_row[8],
         },
         "clusters": clusters,
-        "points": points,
+        "columns": {
+            "count": len(tmdb_ids),
+            "mediaType": media_types,
+            "tmdbId": tmdb_ids,
+            "clusterId": cluster_ids,
+            "x": xs,
+            "y": ys,
+            "z": zs,
+            "title": titles,
+            "year": years,
+            "weightedRating": ratings,
+            "posterPath": poster_paths,
+            "userState": user_states,
+        },
+        "projectionDirty": projection_dirty,
     }

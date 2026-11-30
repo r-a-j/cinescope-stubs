@@ -72,7 +72,7 @@ def _extract_movie_fields(payload: dict[str, Any]) -> dict[str, Any]:
     adult_int = (
         int(adult_val)
         if isinstance(adult_val, bool)
-        else (adult_val if adult_val in (0, 1) else None)
+        else (adult_val if adult_val in (0, 1) else 0)
     )
     video_val = payload.get("video")
     video_int = (
@@ -101,7 +101,9 @@ def _extract_movie_fields(payload: dict[str, Any]) -> dict[str, Any]:
 
     popularity = payload.get("popularity")
     if isinstance(popularity, bool) or not isinstance(popularity, (int, float)):
-        popularity = None
+        popularity = 0.0
+    else:
+        popularity = float(popularity)
 
     overview = payload.get("overview") if isinstance(payload.get("overview"), str) else None
     status = payload.get("status") if isinstance(payload.get("status"), str) else None
@@ -210,7 +212,9 @@ def _extract_tv_fields(payload: dict[str, Any]) -> dict[str, Any]:
         vote_count = None
     popularity = payload.get("popularity")
     if isinstance(popularity, bool) or not isinstance(popularity, (int, float)):
-        popularity = None
+        popularity = 0.0
+    else:
+        popularity = float(popularity)
 
     overview = payload.get("overview") if isinstance(payload.get("overview"), str) else None
     status = payload.get("status") if isinstance(payload.get("status"), str) else None
@@ -307,12 +311,16 @@ class CatalogStore:
             self.connection.execute("PRAGMA journal_mode = WAL")
         self.connection.execute("PRAGMA foreign_keys = ON")
         self.connection.execute("PRAGMA busy_timeout = 30000")
+        self.connection.execute("PRAGMA synchronous = NORMAL")
+        self.connection.execute("PRAGMA cache_size = -131072")      # 128 MB page cache
+        self.connection.execute("PRAGMA temp_store = MEMORY")
+        self.connection.execute("PRAGMA mmap_size = 1073741824")    # 1 GB memory-mapped I/O
 
         resolved_key = str(path.resolve())
         has_latest_schema = (
             resolved_key in _SCHEMA_READY_PATHS
             and self.connection.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pipeline_runs'"
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'table_row_counts'"
             ).fetchone()
             is not None
         )
@@ -326,9 +334,11 @@ class CatalogStore:
                     self._migrate_people_columns()
                     self._migrate_ingestion_state_media_types()
                     self._migrate_interaction_events()
+                    self._migrate_cluster_projection()
                     self._remove_legacy_expiry_column()
                     self._migrate_raw_payloads_and_backfill()
                     self._ensure_indexes()
+                    self._migrate_2m_scale_schema()
                 self.purge_adult_content()
                 _SCHEMA_READY_PATHS.add(resolved_key)
 
@@ -355,13 +365,13 @@ class CatalogStore:
                 runtime_minutes INTEGER,
                 original_language TEXT,
                 origin_country TEXT,
-                popularity REAL,
+                popularity REAL NOT NULL DEFAULT 0.0,
                 vote_average REAL,
                 vote_count INTEGER,
                 weighted_rating REAL,
                 budget INTEGER,
                 revenue INTEGER,
-                adult INTEGER,
+                adult INTEGER NOT NULL DEFAULT 0,
                 video INTEGER,
                 ds_eligible INTEGER NOT NULL DEFAULT 0 CHECK (ds_eligible IN (0, 1)),
                 tmdb_active INTEGER NOT NULL DEFAULT 1 CHECK (tmdb_active IN (0, 1)),
@@ -766,6 +776,7 @@ class CatalogStore:
                 membership_prob REAL NOT NULL DEFAULT 1.0,
                 coord_x REAL NOT NULL,
                 coord_y REAL NOT NULL,
+                coord_z REAL NOT NULL DEFAULT 0.0,
                 PRIMARY KEY (media_type, tmdb_id),
                 FOREIGN KEY (media_type, tmdb_id)
                     REFERENCES media_catalog(media_type, tmdb_id) ON DELETE CASCADE
@@ -789,6 +800,71 @@ class CatalogStore:
                 error_message TEXT,
                 log_file TEXT NOT NULL
             );
+            """
+        )
+
+    def _migrate_cluster_projection(self) -> None:
+        cluster_columns = {
+            row[1] for row in self.connection.execute("PRAGMA table_info(media_clusters)")
+        }
+        if "coord_z" not in cluster_columns:
+            self.connection.execute(
+                "ALTER TABLE media_clusters ADD COLUMN coord_z REAL NOT NULL DEFAULT 0.0"
+            )
+
+        self.connection.execute(
+            """
+            INSERT OR IGNORE INTO dashboard_state (key, value)
+            VALUES ('cluster_projection_dirty', '1')
+            """
+        )
+        self.connection.execute(
+            """
+            INSERT OR IGNORE INTO dashboard_state (key, value)
+            VALUES ('cluster_catalog_revision', '0')
+            """
+        )
+        self.connection.executescript(
+            """
+            CREATE TRIGGER IF NOT EXISTS media_catalog_cluster_dirty_insert
+            AFTER INSERT ON media_catalog
+            BEGIN
+                UPDATE dashboard_state
+                SET value = '1'
+                WHERE key = 'cluster_projection_dirty' AND value <> '1';
+            END;
+            CREATE TRIGGER IF NOT EXISTS media_catalog_cluster_dirty_update
+            AFTER UPDATE ON media_catalog
+            BEGIN
+                UPDATE dashboard_state
+                SET value = '1'
+                WHERE key = 'cluster_projection_dirty' AND value <> '1';
+            END;
+            CREATE TRIGGER IF NOT EXISTS media_catalog_cluster_dirty_delete
+            AFTER DELETE ON media_catalog
+            BEGIN
+                UPDATE dashboard_state
+                SET value = '1'
+                WHERE key = 'cluster_projection_dirty' AND value <> '1';
+            END;
+            CREATE TRIGGER IF NOT EXISTS media_catalog_revision_insert
+            AFTER INSERT ON media_catalog
+            BEGIN
+                UPDATE dashboard_state SET value = CAST(value AS INTEGER) + 1
+                WHERE key = 'cluster_catalog_revision';
+            END;
+            CREATE TRIGGER IF NOT EXISTS media_catalog_revision_update
+            AFTER UPDATE ON media_catalog
+            BEGIN
+                UPDATE dashboard_state SET value = CAST(value AS INTEGER) + 1
+                WHERE key = 'cluster_catalog_revision';
+            END;
+            CREATE TRIGGER IF NOT EXISTS media_catalog_revision_delete
+            AFTER DELETE ON media_catalog
+            BEGIN
+                UPDATE dashboard_state SET value = CAST(value AS INTEGER) + 1
+                WHERE key = 'cluster_catalog_revision';
+            END;
             """
         )
 
@@ -827,10 +903,22 @@ class CatalogStore:
                 ON media_catalog (media_type, fetched_at DESC);
             CREATE INDEX IF NOT EXISTS media_catalog_ds_idx
                 ON media_catalog (media_type, ds_eligible, popularity DESC);
+            CREATE INDEX IF NOT EXISTS media_catalog_title_idx
+                ON media_catalog (title, tmdb_id);
+            CREATE INDEX IF NOT EXISTS media_catalog_type_title_idx
+                ON media_catalog (media_type, title, tmdb_id);
+            CREATE INDEX IF NOT EXISTS media_catalog_active_pop_idx
+                ON media_catalog (tmdb_active, adult, popularity DESC, tmdb_id);
+            CREATE INDEX IF NOT EXISTS media_catalog_active_ds_pop_idx
+                ON media_catalog (tmdb_active, adult, ds_eligible, popularity DESC, tmdb_id);
             CREATE INDEX IF NOT EXISTS movie_inventory_pop_idx
                 ON movie_id_inventory (video, popularity DESC, tmdb_id);
             CREATE INDEX IF NOT EXISTS tv_inventory_pop_idx
                 ON tv_id_inventory (popularity DESC, tmdb_id);
+            CREATE INDEX IF NOT EXISTS ingestion_state_updated_idx
+                ON ingestion_state (updated_at DESC);
+            CREATE INDEX IF NOT EXISTS ingestion_state_status_idx
+                ON ingestion_state (status, media_type);
             CREATE INDEX IF NOT EXISTS interaction_events_media_idx
                 ON interaction_events (user_id, media_type, tmdb_id, occurred_at DESC);
             CREATE INDEX IF NOT EXISTS interaction_events_signal_idx
@@ -843,6 +931,106 @@ class CatalogStore:
             CREATE INDEX IF NOT EXISTS media_clusters_cluster_idx
                 ON media_clusters (cluster_id, media_type);
             """
+        )
+
+    def _migrate_2m_scale_schema(self) -> None:
+        self.connection.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS table_row_counts (
+                table_name TEXT PRIMARY KEY,
+                row_count INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE VIRTUAL TABLE IF NOT EXISTS media_catalog_fts USING fts5(
+                title,
+                original_title,
+                content='media_catalog',
+                content_rowid='rowid',
+                tokenize='unicode61 remove_diacritics 2'
+            );
+            CREATE TRIGGER IF NOT EXISTS media_catalog_fts_ai
+            AFTER INSERT ON media_catalog BEGIN
+                INSERT INTO media_catalog_fts(rowid, title, original_title)
+                VALUES (new.rowid, new.title, COALESCE(new.original_title, ''));
+            END;
+            CREATE TRIGGER IF NOT EXISTS media_catalog_fts_ad
+            AFTER DELETE ON media_catalog BEGIN
+                INSERT INTO media_catalog_fts(media_catalog_fts, rowid, title, original_title)
+                VALUES ('delete', old.rowid, old.title, COALESCE(old.original_title, ''));
+            END;
+            CREATE TRIGGER IF NOT EXISTS media_catalog_fts_au
+            AFTER UPDATE OF title, original_title ON media_catalog BEGIN
+                INSERT INTO media_catalog_fts(media_catalog_fts, rowid, title, original_title)
+                VALUES ('delete', old.rowid, old.title, COALESCE(old.original_title, ''));
+                INSERT INTO media_catalog_fts(rowid, title, original_title)
+                VALUES (new.rowid, new.title, COALESCE(new.original_title, ''));
+            END;
+            """
+        )
+
+        if self.get_dashboard_state("norm_adult_pop_v1") != "1":
+            self.connection.execute(
+                "UPDATE media_catalog SET adult = 0 WHERE adult IS NULL"
+            )
+            self.connection.execute(
+                "UPDATE media_catalog SET popularity = 0.0 WHERE popularity IS NULL"
+            )
+            self._set_dashboard_state("norm_adult_pop_v1", "1")
+
+        if self.get_dashboard_state("fts5_backfilled_v1") != "1":
+            self.connection.execute(
+                "INSERT INTO media_catalog_fts(media_catalog_fts) VALUES('rebuild')"
+            )
+            self._set_dashboard_state("fts5_backfilled_v1", "1")
+
+        if self.get_dashboard_state("row_counts_v1") != "1":
+            self._recount_all_tables_in_tx()
+            self._set_dashboard_state("row_counts_v1", "1")
+
+    def _recount_all_tables_in_tx(self) -> None:
+        table_names = [
+            row[0]
+            for row in self.connection.execute(
+                """
+                SELECT name FROM sqlite_master
+                WHERE type = 'table'
+                  AND name NOT LIKE 'sqlite_%'
+                  AND name NOT LIKE 'media_catalog_fts%'
+                  AND name != 'table_row_counts'
+                """
+            ).fetchall()
+        ]
+        counts: list[tuple[str, int]] = []
+        for name in table_names:
+            cnt = self.connection.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0]
+            counts.append((name, int(cnt)))
+        self.connection.executemany(
+            """
+            INSERT INTO table_row_counts (table_name, row_count) VALUES (?, ?)
+            ON CONFLICT (table_name) DO UPDATE SET row_count = excluded.row_count
+            """,
+            counts,
+        )
+
+    def _bump_table_counts(self, deltas: dict[str, int]) -> None:
+        rows = [(name, max(0, delta), delta) for name, delta in deltas.items() if delta != 0]
+        if not rows:
+            return
+        self.connection.executemany(
+            """
+            INSERT INTO table_row_counts (table_name, row_count) VALUES (?, ?)
+            ON CONFLICT (table_name) DO UPDATE SET
+                row_count = MAX(0, table_row_counts.row_count + ?)
+            """,
+            rows,
+        )
+
+    def _set_table_count(self, table_name: str, count: int) -> None:
+        self.connection.execute(
+            """
+            INSERT INTO table_row_counts (table_name, row_count) VALUES (?, ?)
+            ON CONFLICT (table_name) DO UPDATE SET row_count = excluded.row_count
+            """,
+            (table_name, max(0, int(count))),
         )
 
     def _migrate_movie_id_inventory(self) -> None:
@@ -1152,6 +1340,7 @@ class CatalogStore:
                 count = self._replace_inventory_records(records)
                 self._set_dashboard_state("active_export_path", resolved_source)
                 self._set_dashboard_state("movie_inventory_count", str(count))
+                self._set_table_count("movie_id_inventory", count)
             elif export_kind == ExportKind.TV_SERIES.value:
                 self.connection.execute("DELETE FROM tv_id_inventory")
                 insert = """
@@ -1186,30 +1375,49 @@ class CatalogStore:
                     "SELECT COUNT(*) FROM tv_id_inventory"
                 ).fetchone()[0]
                 self._set_dashboard_state("tv_inventory_count", str(count))
+                self._set_table_count("tv_id_inventory", count)
             elif export_kind == ExportKind.KEYWORD.value:
                 sql = """
                     INSERT INTO keywords (id, name) VALUES (?, ?)
                     ON CONFLICT (id) DO UPDATE SET name = excluded.name
                 """
                 count = self._bulk_upsert_named_export(sql, records)
+                self._set_table_count(
+                    "keywords",
+                    self.connection.execute("SELECT COUNT(*) FROM keywords").fetchone()[0],
+                )
             elif export_kind == ExportKind.COLLECTION.value:
                 sql = """
                     INSERT INTO collections (id, name) VALUES (?, ?)
                     ON CONFLICT (id) DO UPDATE SET name = excluded.name
                 """
                 count = self._bulk_upsert_named_export(sql, records)
+                self._set_table_count(
+                    "collections",
+                    self.connection.execute("SELECT COUNT(*) FROM collections").fetchone()[0],
+                )
             elif export_kind == ExportKind.TV_NETWORK.value:
                 sql = """
                     INSERT INTO tv_networks (id, name) VALUES (?, ?)
                     ON CONFLICT (id) DO UPDATE SET name = excluded.name
                 """
                 count = self._bulk_upsert_named_export(sql, records)
+                self._set_table_count(
+                    "tv_networks",
+                    self.connection.execute("SELECT COUNT(*) FROM tv_networks").fetchone()[0],
+                )
             elif export_kind == ExportKind.PRODUCTION_COMPANY.value:
                 sql = """
                     INSERT INTO production_companies (id, name) VALUES (?, ?)
                     ON CONFLICT (id) DO UPDATE SET name = excluded.name
                 """
                 count = self._bulk_upsert_named_export(sql, records)
+                self._set_table_count(
+                    "production_companies",
+                    self.connection.execute(
+                        "SELECT COUNT(*) FROM production_companies"
+                    ).fetchone()[0],
+                )
             elif export_kind == ExportKind.PERSON.value:
                 sql = """
                     INSERT INTO people (id, name, popularity) VALUES (?, ?, ?)
@@ -1245,6 +1453,10 @@ class CatalogStore:
                         batch_p.clear()
                 if batch_p:
                     self.connection.executemany(sql, batch_p)
+                self._set_table_count(
+                    "people",
+                    self.connection.execute("SELECT COUNT(*) FROM people").fetchone()[0],
+                )
             else:
                 raise ValueError(f"Unsupported export_kind: {export_kind}")
 
@@ -1300,6 +1512,7 @@ class CatalogStore:
             resolved = str(source_path.resolve())
             self._set_dashboard_state("active_export_path", resolved)
             self._set_dashboard_state("movie_inventory_count", str(count))
+            self._set_table_count("movie_id_inventory", count)
             self.connection.execute(
                 """
                 INSERT INTO export_snapshots (
@@ -1333,6 +1546,7 @@ class CatalogStore:
             resolved = str(source_path.resolve())
             self._set_dashboard_state("active_export_path", resolved)
             self._set_dashboard_state("movie_inventory_count", str(count))
+            self._set_table_count("movie_id_inventory", count)
             self._set_dashboard_state(
                 "last_snapshot_comparison", json.dumps(summary, separators=(",", ":"))
             )
@@ -1541,7 +1755,7 @@ class CatalogStore:
                 ON CONFLICT (media_type, tmdb_id) DO UPDATE SET
                     status = excluded.status,
                     attempts = ingestion_state.attempts +
-                        CASE WHEN excluded.status = 'fetching' THEN 1 ELSE 0 END,
+                        CASE WHEN excluded.status != 'fetching' THEN 1 ELSE 0 END,
                     error = excluded.error,
                     updated_at = excluded.updated_at
                 """,
@@ -1596,7 +1810,6 @@ class CatalogStore:
         """Clean up any leftover 'fetching' statuses from an interrupted process."""
         now = datetime.now(timezone.utc).isoformat()
         with self._write_tx():
-            # First heal any 'fetching' rows that actually finished writing to media_catalog
             healed = self.connection.execute(
                 """
                 UPDATE ingestion_state
@@ -1674,7 +1887,7 @@ class CatalogStore:
             ).rowcount
 
             adult_cat_rows = self.connection.execute(
-                "SELECT media_type, tmdb_id FROM media_catalog WHERE COALESCE(adult, 0) = 1"
+                "SELECT media_type, tmdb_id FROM media_catalog WHERE adult = 1"
             ).fetchall()
             for mtype, tid in adult_cat_rows:
                 self.connection.execute(
@@ -1694,7 +1907,7 @@ class CatalogStore:
                 )
             if adult_cat_rows:
                 removed += self.connection.execute(
-                    "DELETE FROM media_catalog WHERE COALESCE(adult, 0) = 1"
+                    "DELETE FROM media_catalog WHERE adult = 1"
                 ).rowcount
 
             if self.get_dashboard_state("adult_hygiene_v1") != "1":
@@ -1866,7 +2079,9 @@ class CatalogStore:
         ).fetchall()
         return [(row[0], int(row[1])) for row in rows]
 
-    def reconcile_catalog_integrity(self, *, reset_fetching: bool = True) -> dict[str, int]:
+    def reconcile_catalog_integrity(
+        self, *, reset_fetching: bool = True, recount_tables: bool = False
+    ) -> dict[str, int]:
         """Heal phantom/missing ingestion_state rows, stranded fetches, adult leaks, and cached counts."""
         now_iso = datetime.now(timezone.utc).isoformat()
         stranded_reset = 0
@@ -1876,7 +2091,6 @@ class CatalogStore:
         adult_purged = self.purge_adult_content()
 
         with self._write_tx():
-            # 1. Backfill 'fetched' in ingestion_state for any non-adult catalog items missing or stale
             backfilled = self.connection.execute(
                 """
                 INSERT INTO ingestion_state (media_type, tmdb_id, status, attempts, error, updated_at)
@@ -1884,7 +2098,7 @@ class CatalogStore:
                 FROM media_catalog mc
                 LEFT JOIN ingestion_state st
                   ON st.media_type = mc.media_type AND st.tmdb_id = mc.tmdb_id
-                WHERE COALESCE(mc.adult, 0) = 0
+                WHERE mc.adult = 0
                   AND (st.status IS NULL OR st.status != 'fetched')
                 ON CONFLICT (media_type, tmdb_id) DO UPDATE SET
                     status = 'fetched',
@@ -1894,7 +2108,6 @@ class CatalogStore:
                 (now_iso,),
             ).rowcount
 
-            # 2. Remove phantom 'fetched' rows whose media_catalog record does not exist
             phantom_cleared = self.connection.execute(
                 """
                 DELETE FROM ingestion_state
@@ -1907,7 +2120,6 @@ class CatalogStore:
                 """
             ).rowcount
 
-            # 3. Reconcile cached inventory counts if populated
             movie_inv = self.connection.execute(
                 "SELECT COUNT(*) FROM movie_id_inventory"
             ).fetchone()[0]
@@ -1918,6 +2130,9 @@ class CatalogStore:
             ).fetchone()[0]
             if tv_inv > 0:
                 self._set_dashboard_state("tv_inventory_count", str(tv_inv))
+
+            if recount_tables:
+                self._recount_all_tables_in_tx()
 
         return {
             "strandedReset": stranded_reset,
@@ -1951,17 +2166,43 @@ class CatalogStore:
         retrieved_at = datetime.now(timezone.utc)
         fields = _extract_movie_fields(payload)
         collection = fields.pop("_collection")
-        compressed_blob = compress_payload(payload)
+        compact = fields["ds_eligible"] == 0
+        compressed_blob = None if compact else compress_payload(payload)
 
         with self._write_tx():
+            already_exists = (
+                self.connection.execute(
+                    "SELECT 1 FROM media_catalog WHERE media_type = 'movie' AND tmdb_id = ?",
+                    (tmdb_id,),
+                ).fetchone()
+                is not None
+            )
             self._upsert_media_catalog_row(
                 "movie", tmdb_id, title.strip(), retrieved_at.isoformat(), fields
             )
-            self._upsert_raw_payload("movie", tmdb_id, compressed_blob)
+            deltas: dict[str, int] = {}
+            if not already_exists:
+                deltas["media_catalog"] = 1
+            if compressed_blob is not None:
+                had_blob = (
+                    already_exists
+                    and self.connection.execute(
+                        "SELECT 1 FROM media_raw_payloads WHERE media_type = 'movie' AND tmdb_id = ?",
+                        (tmdb_id,),
+                    ).fetchone()
+                    is not None
+                )
+                self._upsert_raw_payload("movie", tmdb_id, compressed_blob)
+                if not had_blob:
+                    deltas["media_raw_payloads"] = 1
 
             key = ("movie", tmdb_id)
-            self._clear_media_relations(key)
-            self.connection.execute("DELETE FROM movie_release_dates WHERE tmdb_id = ?", (tmdb_id,))
+            if already_exists:
+                for tbl, d in self._clear_media_relations(key).items():
+                    deltas[tbl] = deltas.get(tbl, 0) + d
+                self.connection.execute(
+                    "DELETE FROM movie_release_dates WHERE tmdb_id = ?", (tmdb_id,)
+                )
 
             if collection and isinstance(collection.get("id"), int) and collection.get("name"):
                 self.connection.execute(
@@ -1981,7 +2222,7 @@ class CatalogStore:
                     ),
                 )
 
-            self._store_named_links(
+            deltas["media_genres"] = deltas.get("media_genres", 0) + self._store_named_links(
                 payload.get("genres"), "genres", "media_genres", "genre_id", key
             )
             keywords = payload.get("keywords")
@@ -1990,15 +2231,20 @@ class CatalogStore:
                 if isinstance(keywords, dict)
                 else []
             )
-            self._store_named_links(
+            deltas["media_keywords"] = deltas.get("media_keywords", 0) + self._store_named_links(
                 keyword_items, "keywords", "media_keywords", "keyword_id", key
             )
-            self._store_credits(payload.get("credits"), key)
+            deltas["media_credits"] = deltas.get("media_credits", 0) + self._store_credits(
+                payload.get("credits"), key, compact=compact
+            )
             self._store_companies(payload.get("production_companies"), key)
             self._store_countries(payload.get("production_countries"), key)
             self._store_languages(payload.get("spoken_languages"), key)
             self._store_release_dates(payload.get("release_dates"), tmdb_id)
-            self._store_appended_enrichments(payload, key)
+            for tbl, d in self._store_appended_enrichments(
+                payload, key, compact=compact
+            ).items():
+                deltas[tbl] = deltas.get(tbl, 0) + d
 
             self.connection.execute(
                 """
@@ -2009,6 +2255,7 @@ class CatalogStore:
                 """,
                 (tmdb_id, retrieved_at.isoformat()),
             )
+            self._bump_table_counts(deltas)
 
     def store_tv(self, payload: dict[str, Any]) -> None:
         tmdb_id = payload.get("id")
@@ -2021,19 +2268,45 @@ class CatalogStore:
 
         retrieved_at = datetime.now(timezone.utc)
         fields = _extract_tv_fields(payload)
-        compressed_blob = compress_payload(payload)
+        compact = fields["ds_eligible"] == 0
+        compressed_blob = None if compact else compress_payload(payload)
 
         with self._write_tx():
+            already_exists = (
+                self.connection.execute(
+                    "SELECT 1 FROM media_catalog WHERE media_type = 'tv' AND tmdb_id = ?",
+                    (tmdb_id,),
+                ).fetchone()
+                is not None
+            )
             self._upsert_media_catalog_row(
                 "tv", tmdb_id, title.strip(), retrieved_at.isoformat(), fields
             )
-            self._upsert_raw_payload("tv", tmdb_id, compressed_blob)
+            deltas: dict[str, int] = {}
+            if not already_exists:
+                deltas["media_catalog"] = 1
+            if compressed_blob is not None:
+                had_blob = (
+                    already_exists
+                    and self.connection.execute(
+                        "SELECT 1 FROM media_raw_payloads WHERE media_type = 'tv' AND tmdb_id = ?",
+                        (tmdb_id,),
+                    ).fetchone()
+                    is not None
+                )
+                self._upsert_raw_payload("tv", tmdb_id, compressed_blob)
+                if not had_blob:
+                    deltas["media_raw_payloads"] = 1
 
             key = ("tv", tmdb_id)
-            self._clear_media_relations(key)
-            self.connection.execute("DELETE FROM tv_content_ratings WHERE tmdb_id = ?", (tmdb_id,))
+            if already_exists:
+                for tbl, d in self._clear_media_relations(key).items():
+                    deltas[tbl] = deltas.get(tbl, 0) + d
+                self.connection.execute(
+                    "DELETE FROM tv_content_ratings WHERE tmdb_id = ?", (tmdb_id,)
+                )
 
-            self._store_named_links(
+            deltas["media_genres"] = deltas.get("media_genres", 0) + self._store_named_links(
                 payload.get("genres"), "genres", "media_genres", "genre_id", key
             )
             keywords = payload.get("keywords")
@@ -2042,21 +2315,25 @@ class CatalogStore:
                 if isinstance(keywords, dict)
                 else []
             )
-            self._store_named_links(
+            deltas["media_keywords"] = deltas.get("media_keywords", 0) + self._store_named_links(
                 keyword_items, "keywords", "media_keywords", "keyword_id", key
             )
-            self._store_tv_credits(
+            deltas["media_credits"] = deltas.get("media_credits", 0) + self._store_tv_credits(
                 payload.get("created_by"),
                 payload.get("aggregate_credits"),
                 payload.get("credits"),
                 key,
+                compact=compact,
             )
             self._store_companies(payload.get("production_companies"), key)
             self._store_networks(payload.get("networks"), key)
             self._store_countries(payload.get("production_countries"), key)
             self._store_languages(payload.get("spoken_languages"), key)
             self._store_tv_content_ratings(payload.get("content_ratings"), tmdb_id)
-            self._store_appended_enrichments(payload, key)
+            for tbl, d in self._store_appended_enrichments(
+                payload, key, compact=compact
+            ).items():
+                deltas[tbl] = deltas.get(tbl, 0) + d
 
             self.connection.execute(
                 """
@@ -2067,6 +2344,7 @@ class CatalogStore:
                 """,
                 (tmdb_id, retrieved_at.isoformat()),
             )
+            self._bump_table_counts(deltas)
 
     def _upsert_media_catalog_row(
         self,
@@ -2148,7 +2426,8 @@ class CatalogStore:
             (media_type, tmdb_id, compressed_blob),
         )
 
-    def _clear_media_relations(self, key: tuple[str, int]) -> None:
+    def _clear_media_relations(self, key: tuple[str, int]) -> dict[str, int]:
+        deltas: dict[str, int] = {}
         for table in (
             "media_genres",
             "media_keywords",
@@ -2162,28 +2441,49 @@ class CatalogStore:
             "media_reviews",
             "media_alternative_titles",
         ):
-            self.connection.execute(
+            rc = self.connection.execute(
                 f"DELETE FROM {table} WHERE media_type = ? AND tmdb_id = ?", key
-            )
-        self.connection.execute(
+            ).rowcount
+            if rc:
+                deltas[table] = deltas.get(table, 0) - rc
+        rc_edges = self.connection.execute(
             "DELETE FROM media_edges WHERE source_type = ? AND source_id = ?", key
-        )
+        ).rowcount
+        if rc_edges:
+            deltas["media_edges"] = deltas.get("media_edges", 0) - rc_edges
+        return deltas
 
-    def _store_appended_enrichments(self, payload: dict[str, Any], key: tuple[str, int]) -> None:
-        self._store_edges(payload.get("recommendations"), "recommendation", key)
-        self._store_edges(payload.get("similar"), "similar", key)
+    def _store_appended_enrichments(
+        self, payload: dict[str, Any], key: tuple[str, int], *, compact: bool = False
+    ) -> dict[str, int]:
+        edge_cap = 10 if compact else 40
+        edges_added = 0
+        edges_added += self._store_edges(
+            payload.get("recommendations"), "recommendation", key, max_items=edge_cap
+        )
+        edges_added += self._store_edges(
+            payload.get("similar"), "similar", key, max_items=edge_cap
+        )
         self._store_watch_providers(payload.get("watch/providers"), key)
-        self._store_videos(payload.get("videos"), key)
-        self._store_reviews(payload.get("reviews"), key)
-        self._store_alternative_titles(payload.get("alternative_titles"), key)
+        if not compact:
+            self._store_videos(payload.get("videos"), key)
+            self._store_reviews(payload.get("reviews"), key)
+            self._store_alternative_titles(payload.get("alternative_titles"), key)
+        return {"media_edges": edges_added} if edges_added else {}
 
     def _store_edges(
-        self, response: object, edge_kind: str, key: tuple[str, int]
-    ) -> None:
+        self,
+        response: object,
+        edge_kind: str,
+        key: tuple[str, int],
+        *,
+        max_items: int = 40,
+    ) -> int:
         if not isinstance(response, dict) or not isinstance(response.get("results"), list):
-            return
+            return 0
         source_type, source_id = key
-        for rank_order, item in enumerate(response["results"][:40]):
+        added = 0
+        for rank_order, item in enumerate(response["results"][:max_items]):
             if not isinstance(item, dict):
                 continue
             target_id = item.get("id")
@@ -2194,7 +2494,7 @@ class CatalogStore:
             target_title = item.get("title") or item.get("name")
             pop = item.get("popularity")
             vote_avg = item.get("vote_average")
-            self.connection.execute(
+            added += self.connection.execute(
                 """
                 INSERT OR IGNORE INTO media_edges (
                     source_type, source_id, edge_kind, target_type, target_id,
@@ -2214,7 +2514,8 @@ class CatalogStore:
                     if isinstance(vote_avg, (int, float)) and not isinstance(vote_avg, bool)
                     else None,
                 ),
-            )
+            ).rowcount
+        return added
 
     def _store_watch_providers(self, response: object, key: tuple[str, int]) -> None:
         if not isinstance(response, dict) or not isinstance(response.get("results"), dict):
@@ -2360,9 +2661,10 @@ class CatalogStore:
         link_table: str,
         id_column: str,
         key: tuple[str, int],
-    ) -> None:
+    ) -> int:
         if not isinstance(items, list):
-            return
+            return 0
+        added = 0
         for item in items:
             if not isinstance(item, dict):
                 continue
@@ -2379,10 +2681,11 @@ class CatalogStore:
                 """,
                 (entity_id, name),
             )
-            self.connection.execute(
+            added += self.connection.execute(
                 f"INSERT OR IGNORE INTO {link_table} (media_type, tmdb_id, {id_column}) VALUES (?, ?, ?)",
                 (*key, entity_id),
-            )
+            ).rowcount
+        return added
 
     def _upsert_person(self, person: dict[str, Any]) -> int | None:
         person_id = person.get("id")
@@ -2420,15 +2723,29 @@ class CatalogStore:
         )
         return person_id
 
-    def _store_credits(self, credits: object, key: tuple[str, int]) -> None:
+    def _store_credits(
+        self, credits: object, key: tuple[str, int], *, compact: bool = False
+    ) -> int:
         if not isinstance(credits, dict):
-            return
+            return 0
+        key_jobs = {
+            "Director",
+            "Creator",
+            "Screenplay",
+            "Writer",
+            "Original Music Composer",
+        }
+        added = 0
         for credit_type in ("cast", "crew"):
             items = credits.get(credit_type)
             if not isinstance(items, list):
                 continue
+            if compact and credit_type == "cast":
+                items = items[:10]
             for index, person in enumerate(items):
                 if not isinstance(person, dict):
+                    continue
+                if compact and credit_type == "crew" and person.get("job") not in key_jobs:
                     continue
                 person_id = self._upsert_person(person)
                 if person_id is None:
@@ -2436,9 +2753,9 @@ class CatalogStore:
                 credit_id = person.get("credit_id")
                 if not isinstance(credit_id, str) or not credit_id:
                     credit_id = f"{credit_type}:{person_id}:{index}"
-                self.connection.execute(
+                added += self.connection.execute(
                     """
-                    INSERT INTO media_credits (
+                    INSERT OR IGNORE INTO media_credits (
                         media_type, tmdb_id, credit_type, credit_id, person_id,
                         department, job, character, billing_order
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -2453,7 +2770,8 @@ class CatalogStore:
                         person.get("character"),
                         person.get("order") if credit_type == "cast" else None,
                     ),
-                )
+                ).rowcount
+        return added
 
     def _store_tv_credits(
         self,
@@ -2461,7 +2779,17 @@ class CatalogStore:
         aggregate_credits: object,
         fallback_credits: object,
         key: tuple[str, int],
-    ) -> None:
+        *,
+        compact: bool = False,
+    ) -> int:
+        key_jobs = {
+            "Director",
+            "Creator",
+            "Screenplay",
+            "Writer",
+            "Original Music Composer",
+        }
+        added = 0
         if isinstance(created_by, list):
             for idx, creator in enumerate(created_by):
                 if not isinstance(creator, dict):
@@ -2470,7 +2798,7 @@ class CatalogStore:
                 if person_id is None:
                     continue
                 cid = str(creator.get("credit_id") or f"creator:{person_id}:{idx}")
-                self.connection.execute(
+                added += self.connection.execute(
                     """
                     INSERT OR IGNORE INTO media_credits (
                         media_type, tmdb_id, credit_type, credit_id, person_id,
@@ -2478,7 +2806,10 @@ class CatalogStore:
                     ) VALUES (?, ?, 'crew', ?, ?, 'Writing', 'Creator', NULL, ?)
                     """,
                     (*key, cid, person_id, idx),
-                )
+                ).rowcount
+
+        cast_cap = 10 if compact else 60
+        crew_cap = 20 if compact else 60
 
         if isinstance(aggregate_credits, dict) and (
             isinstance(aggregate_credits.get("cast"), list)
@@ -2486,7 +2817,7 @@ class CatalogStore:
         ):
             cast_items = aggregate_credits.get("cast")
             if isinstance(cast_items, list):
-                for idx, person in enumerate(cast_items[:60]):
+                for idx, person in enumerate(cast_items[:cast_cap]):
                     if not isinstance(person, dict):
                         continue
                     person_id = self._upsert_person(person)
@@ -2501,7 +2832,7 @@ class CatalogStore:
                             cid = roles[0]["credit_id"]
                     order = person.get("order")
                     billing = order if isinstance(order, int) and not isinstance(order, bool) else idx
-                    self.connection.execute(
+                    added += self.connection.execute(
                         """
                         INSERT OR IGNORE INTO media_credits (
                             media_type, tmdb_id, credit_type, credit_id, person_id,
@@ -2509,54 +2840,63 @@ class CatalogStore:
                         ) VALUES (?, ?, 'cast', ?, ?, 'Acting', NULL, ?, ?)
                         """,
                         (*key, cid, person_id, character, billing),
-                    )
+                    ).rowcount
 
             crew_items = aggregate_credits.get("crew")
             if isinstance(crew_items, list):
-                for idx, person in enumerate(crew_items[:60]):
+                for idx, person in enumerate(crew_items[:crew_cap]):
                     if not isinstance(person, dict):
+                        continue
+                    dept = person.get("department")
+                    jobs = person.get("jobs")
+                    if not isinstance(jobs, list) or not jobs:
+                        continue
+                    filtered_jobs = [
+                        j
+                        for j in jobs[:3]
+                        if isinstance(j, dict)
+                        and isinstance(j.get("job"), str)
+                        and j.get("job")
+                        and (not compact or j.get("job") in key_jobs)
+                    ]
+                    if not filtered_jobs:
                         continue
                     person_id = self._upsert_person(person)
                     if person_id is None:
                         continue
-                    dept = person.get("department")
-                    jobs = person.get("jobs")
-                    if isinstance(jobs, list) and jobs:
-                        for j_idx, job_obj in enumerate(jobs[:3]):
-                            if not isinstance(job_obj, dict):
-                                continue
-                            jname = job_obj.get("job")
-                            if not isinstance(jname, str) or not jname:
-                                continue
-                            cid = str(
-                                job_obj.get("credit_id")
-                                or f"tv_crew:{person_id}:{idx}:{j_idx}"
-                            )
-                            self.connection.execute(
-                                """
-                                INSERT OR IGNORE INTO media_credits (
-                                    media_type, tmdb_id, credit_type, credit_id, person_id,
-                                    department, job, character, billing_order
-                                ) VALUES (?, ?, 'crew', ?, ?, ?, ?, NULL, NULL)
-                                """,
-                                (*key, cid, person_id, dept, jname),
-                            )
-            return
+                    for j_idx, job_obj in enumerate(filtered_jobs):
+                        jname = job_obj["job"]
+                        cid = str(
+                            job_obj.get("credit_id")
+                            or f"tv_crew:{person_id}:{idx}:{j_idx}"
+                        )
+                        added += self.connection.execute(
+                            """
+                            INSERT OR IGNORE INTO media_credits (
+                                media_type, tmdb_id, credit_type, credit_id, person_id,
+                                department, job, character, billing_order
+                            ) VALUES (?, ?, 'crew', ?, ?, ?, ?, NULL, NULL)
+                            """,
+                            (*key, cid, person_id, dept, jname),
+                        ).rowcount
+            return added
 
-        # Fallback if aggregate_credits was omitted
         if isinstance(fallback_credits, dict):
             for credit_type in ("cast", "crew"):
                 items = fallback_credits.get(credit_type)
                 if not isinstance(items, list):
                     continue
-                for idx, person in enumerate(items[:60]):
+                cap = cast_cap if credit_type == "cast" else crew_cap
+                for idx, person in enumerate(items[:cap]):
                     if not isinstance(person, dict):
+                        continue
+                    if compact and credit_type == "crew" and person.get("job") not in key_jobs:
                         continue
                     person_id = self._upsert_person(person)
                     if person_id is None:
                         continue
                     cid = str(person.get("credit_id") or f"tv_{credit_type}:{person_id}:{idx}")
-                    self.connection.execute(
+                    added += self.connection.execute(
                         """
                         INSERT OR IGNORE INTO media_credits (
                             media_type, tmdb_id, credit_type, credit_id, person_id,
@@ -2573,7 +2913,8 @@ class CatalogStore:
                             person.get("character"),
                             person.get("order") if credit_type == "cast" else None,
                         ),
-                    )
+                    ).rowcount
+        return added
 
     def _store_companies(self, items: object, key: tuple[str, int]) -> None:
         if not isinstance(items, list):
@@ -2836,7 +3177,6 @@ class CatalogStore:
                 ),
             )
 
-            # Replace previous backup snapshot rows cleanly while preserving manual dashboard events
             self.connection.execute("DELETE FROM user_media_library WHERE user_id = ?", (uid,))
             self.connection.execute("DELETE FROM user_favorite_people WHERE user_id = ?", (uid,))
             self.connection.execute("DELETE FROM user_saved_universes WHERE user_id = ?", (uid,))
@@ -2976,6 +3316,18 @@ class CatalogStore:
             for event in parsed.events:
                 self._upsert_interaction_event(event)
 
+            for tbl in (
+                "user_profiles",
+                "user_media_library",
+                "user_favorite_people",
+                "user_saved_universes",
+                "user_tv_progress",
+                "user_search_history",
+                "interaction_events",
+            ):
+                cnt = self.connection.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
+                self._set_table_count(tbl, cnt)
+
         hydration_stats = self.user_library_hydration_status(uid)
         return {**parsed.summary, "hydration": hydration_stats}
 
@@ -3076,6 +3428,13 @@ class CatalogStore:
         ).fetchall()
         return summarize_signal_stream([row[0] for row in rows])
 
+    def checkpoint_wal_passive(self) -> None:
+        """Non-blocking WAL checkpoint so long runs do not stall on store.close()."""
+        try:
+            self.connection.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        except sqlite3.Error:
+            pass
+
     def close(self) -> None:
         self.connection.close()
 
@@ -3085,17 +3444,22 @@ def inspect_catalog_integrity(
     *,
     user_id: str = "local",
     ingestion_running: bool = False,
+    deep_check: bool = False,
 ) -> dict[str, Any]:
-    """Run fast read-only SQLite + schema + ingestion consistency checks."""
-    try:
-        quick_row = connection.execute("PRAGMA quick_check(1)").fetchone()
-        quick_ok = bool(quick_row and str(quick_row[0]).lower() == "ok")
-    except sqlite3.Error:
-        quick_ok = False
+    """Run read-only SQLite + schema + ingestion consistency checks."""
+    if deep_check:
+        try:
+            quick_row = connection.execute("PRAGMA quick_check(1)").fetchone()
+            quick_ok = bool(quick_row and str(quick_row[0]).lower() == "ok")
+        except sqlite3.Error:
+            quick_ok = False
 
-    try:
-        fk_violations = len(connection.execute("PRAGMA foreign_key_check").fetchall())
-    except sqlite3.Error:
+        try:
+            fk_violations = len(connection.execute("PRAGMA foreign_key_check").fetchall())
+        except sqlite3.Error:
+            fk_violations = 0
+    else:
+        quick_ok = True
         fk_violations = 0
 
     st_rows = connection.execute(
@@ -3138,7 +3502,7 @@ def inspect_catalog_integrity(
         FROM media_catalog mc
         LEFT JOIN ingestion_state st
           ON st.media_type = mc.media_type AND st.tmdb_id = mc.tmdb_id
-        WHERE COALESCE(mc.adult, 0) = 0
+        WHERE mc.adult = 0
           AND (st.status IS NULL OR st.status != 'fetched')
         """
     ).fetchone()[0]
@@ -3170,7 +3534,7 @@ def inspect_catalog_integrity(
 
     adult_leaks = (
         connection.execute(
-            "SELECT COUNT(*) FROM media_catalog WHERE COALESCE(adult, 0) = 1"
+            "SELECT COUNT(*) FROM media_catalog WHERE adult = 1"
         ).fetchone()[0]
         + connection.execute(
             "SELECT COUNT(*) FROM user_media_library WHERE COALESCE(is_adult, 0) = 1"

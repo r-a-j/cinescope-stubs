@@ -104,25 +104,35 @@ def _load_region_providers(
     keys: list[tuple[str, int]],
     region: str,
 ) -> dict[tuple[str, int], list[str]]:
+    """Point-lookup streaming providers for only the rendered candidate keys using the PK index."""
     if not keys or not region:
         return {}
+    by_type: dict[str, list[int]] = {}
+    for mtype, tid in keys:
+        by_type.setdefault(mtype, []).append(int(tid))
+
     result: dict[tuple[str, int], list[str]] = {}
-    for mtype, tid, pname in connection.execute(
-        """
-        SELECT media_type, tmdb_id, provider_name
-        FROM media_watch_providers
-        WHERE region = ? AND monetization_type IN ('flatrate', 'free')
-        ORDER BY COALESCE(display_priority, 999) ASC
-        """,
-        (region.upper(),),
-    ):
-        k = (mtype, int(tid))
-        if k in result:
-            if pname not in result[k] and len(result[k]) < 3:
-                result[k].append(pname)
-        else:
-            result[k] = [pname]
-    return {k: result[k] for k in keys if k in result}
+    upper_region = region.upper()
+    for mtype, tids in by_type.items():
+        unique_ids = list(dict.fromkeys(tids))
+        placeholders = ",".join("?" for _ in unique_ids)
+        for tid, pname in connection.execute(
+            f"""
+            SELECT tmdb_id, provider_name
+            FROM media_watch_providers
+            WHERE media_type = ?
+              AND tmdb_id IN ({placeholders})
+              AND region = ?
+              AND monetization_type IN ('flatrate', 'free')
+            ORDER BY COALESCE(display_priority, 999) ASC
+            """,
+            (mtype, *unique_ids, upper_region),
+        ):
+            k = (mtype, int(tid))
+            bucket = result.setdefault(k, [])
+            if pname not in bucket and len(bucket) < 3:
+                bucket.append(pname)
+    return result
 
 
 def recommend_similar_items(
@@ -169,13 +179,36 @@ def recommend_similar_items(
     seed_kws = set(seed.keywords)
     seed_genres = set(seed.genres)
 
+    # Shortlist top candidates with NumPy before detailed Python explanation scoring
+    if len(fspace.items) > 1500:
+        fast_sim = 0.65 * np.maximum(0.0, dense_sims) + 0.35 * np.maximum(0.0, tag_sims)
+        if media_filter in {"movie", "tv"}:
+            type_mask = np.fromiter(
+                (it.media_type == media_filter for it in fspace.items),
+                dtype=bool,
+                count=len(fspace.items),
+            )
+            fast_sim = np.where(type_mask, fast_sim, -1.0)
+        fast_sim[seed_idx] = -1.0
+        top_k = min(len(fspace.items), 1500)
+        top_part = np.argpartition(fast_sim, -top_k)[-top_k:]
+        extra = {
+            fspace.key_to_index[k]
+            for k in edge_bonuses
+            if k in fspace.key_to_index
+        }
+        candidate_indices = list(set(top_part.tolist()) | extra)
+    else:
+        candidate_indices = list(range(len(fspace.items)))
+
     candidates: list[tuple[float, int, str]] = []
-    for idx, cand in enumerate(fspace.items):
+    for idx in candidate_indices:
         if idx == seed_idx:
             continue
+        cand = fspace.items[idx]
         if media_filter in {"movie", "tv"} and cand.media_type != media_filter:
             continue
-        if cand.adult or is_explicit_adult_payload(cand.title, None):
+        if cand.adult:
             continue
         if cand.vote_count < 3 and cand.media_key not in edge_bonuses:
             continue
@@ -467,7 +500,7 @@ def build_user_taste_profile(
             for j in range(i + 1, len(psrc)):
                 pair_weights[f"{psrc[i]} × {psrc[j]}"] += w
 
-    # Layer explicit dashboard interaction events (including standalone local clicks without backup)
+    # Layer explicit dashboard interaction events
     for key, sigs in ev_by_key.items():
         summary = summarize_signal_stream(sigs)
         if summary["disliked"] or summary["dismissed"]:
@@ -581,12 +614,11 @@ def build_user_taste_profile(
             for g in it.genres:
                 genre_weights[g] += w
 
-    # Build Multi-Centroid User Taste Islands over enriched positive items!
+    # Build Multi-Centroid User Taste Islands over enriched positive items
     matched_pos: list[tuple[int, float, tuple[str, int]]] = []
     for key, w in positive_weights.items():
         idx = fspace.key_to_index.get(key)
         if idx is not None:
-            # Prefer watched/liked items more strongly than unwatched backlog when forming islands
             island_w = w * (1.35 if key in watched_keys else 0.72)
             matched_pos.append((idx, island_w, key))
 
@@ -668,7 +700,6 @@ def build_user_taste_profile(
             )
             island_centroids.append(centroid)
 
-        # Sort islands by total engagement weight
         order = sorted(
             range(len(taste_islands)),
             key=lambda i: taste_islands[i]["weight"],
@@ -814,7 +845,6 @@ def recommend_for_user(
     lang_weights: Counter[str] = internal["lang_weights"]
     tracked_universe_parts: dict[tuple[str, int], str] = internal["tracked_universe_parts"]
 
-    allow_adult = profile["allowAdultContent"]
     region = profile["region"]
     taste_islands = profile["tasteIslands"]
 
@@ -847,7 +877,7 @@ def recommend_for_user(
         else np.zeros(len(fspace.items), dtype=np.float32)
     )
 
-    # Direct graph edges from the user's top watched/liked items
+    # Batch direct graph edges from the user's top watched/liked items (1-2 SQL queries)
     top_pos_keys = [
         k
         for k, _ in sorted(
@@ -857,17 +887,21 @@ def recommend_for_user(
     ][:35]
     seed_edge_map: dict[tuple[str, int], tuple[float, str]] = {}
     if top_pos_keys:
+        by_source_type: dict[str, list[int]] = {}
         for s_type, s_id in top_pos_keys:
-            s_idx = fspace.key_to_index.get((s_type, s_id))
-            s_title = fspace.items[s_idx].title if s_idx is not None else f"#{s_id}"
-            for edge_kind, t_type, t_id, r_ord in connection.execute(
-                """
-                SELECT edge_kind, target_type, target_id, rank_order
+            by_source_type.setdefault(s_type, []).append(int(s_id))
+        for s_type, s_ids in by_source_type.items():
+            placeholders = ",".join("?" for _ in s_ids)
+            for s_id, edge_kind, t_type, t_id, r_ord in connection.execute(
+                f"""
+                SELECT source_id, edge_kind, target_type, target_id, rank_order
                 FROM media_edges
-                WHERE source_type = ? AND source_id = ? AND rank_order < 12
+                WHERE source_type = ? AND source_id IN ({placeholders}) AND rank_order < 12
                 """,
-                (s_type, s_id),
+                (s_type, *s_ids),
             ):
+                s_idx = fspace.key_to_index.get((s_type, int(s_id)))
+                s_title = fspace.items[s_idx].title if s_idx is not None else f"#{s_id}"
                 eb = (0.12 if edge_kind == "recommendation" else 0.07) * max(
                     0.4, 1.0 - int(r_ord) * 0.05
                 )
@@ -875,12 +909,44 @@ def recommend_for_user(
                 if eb > seed_edge_map.get(tkey, (0.0, ""))[0]:
                     seed_edge_map[tkey] = (eb, s_title)
 
+    # Pre-filter candidate indices with NumPy instead of scoring all 25k+ rows in Python
+    if mode == "watchlist":
+        candidate_indices = [
+            fspace.key_to_index[k] for k in watchlist_keys if k in fspace.key_to_index
+        ]
+    elif island_sims.shape[1] > 0 and len(fspace.items) > 2000:
+        max_isl = np.max(island_sims, axis=1)
+        qual_vec = np.fromiter(
+            (min(1.0, max(0.15, (it.weighted_rating - 5.0) / 4.0)) for it in fspace.items),
+            dtype=np.float32,
+            count=len(fspace.items),
+        )
+        fast_rank = 0.65 * np.maximum(0.0, max_isl) + 0.35 * qual_vec
+        if media_filter in {"movie", "tv"}:
+            type_mask = np.fromiter(
+                (it.media_type == media_filter for it in fspace.items),
+                dtype=bool,
+                count=len(fspace.items),
+            )
+            fast_rank = np.where(type_mask, fast_rank, -1.0)
+        top_k = min(len(fspace.items), 2000)
+        top_part = np.argpartition(fast_rank, -top_k)[-top_k:]
+        extra = {
+            fspace.key_to_index[k]
+            for k in (*seed_edge_map.keys(), *tracked_universe_parts.keys())
+            if k in fspace.key_to_index
+        }
+        candidate_indices = list(set(top_part.tolist()) | extra)
+    else:
+        candidate_indices = list(range(len(fspace.items)))
+
     scored_pool: list[dict[str, Any]] = []
-    for idx, cand in enumerate(fspace.items):
+    for idx in candidate_indices:
+        cand = fspace.items[idx]
         key = cand.media_key
         if media_filter in {"movie", "tv"} and cand.media_type != media_filter:
             continue
-        if cand.adult or is_explicit_adult_payload(cand.title, None):
+        if cand.adult:
             continue
         if key in negative_keys:
             continue
@@ -953,7 +1019,6 @@ def recommend_for_user(
                 - neg_penalty
             )
         else:
-            # Cold-start or unhydrated fallback using genre + language + quality + favorite artists
             raw_score = (
                 0.38 * g_aff
                 + 0.36 * qual_norm
@@ -1016,71 +1081,72 @@ def recommend_for_user(
 
     scored_pool.sort(key=lambda x: x["score"], reverse=True)
 
-    # MMR Diversity Selection across top candidates so recommendations span all Taste Islands
-    candidate_cap = scored_pool[: min(len(scored_pool), max(limit * 6, 80))]
-    selected_entries: list[dict[str, Any]] = []
-    selected_vecs: list[np.ndarray] = []
-    seen_collections: Counter[int] = Counter()
+    results: list[dict[str, Any]] = []
+    if mode != "lanes":
+        # MMR Diversity Selection across top candidates so recommendations span all Taste Islands
+        candidate_cap = scored_pool[: min(len(scored_pool), max(limit * 6, 80))]
+        selected_entries: list[dict[str, Any]] = []
+        selected_vecs: list[np.ndarray] = []
+        seen_collections: Counter[int] = Counter()
 
-    while candidate_cap and len(selected_entries) < limit:
-        best_pos = 0
-        best_mmr = -1e9
-        for pos, entry in enumerate(candidate_cap):
-            cand_item = fspace.items[entry["idx"]]
-            col_pen = (
-                0.12 * seen_collections[cand_item.collection_id]
-                if cand_item.collection_id
-                else 0.0
-            )
-            if not selected_vecs or diversity_mmr <= 0:
-                mmr_val = entry["score"] - col_pen
-            else:
-                vec = fspace.embeddings[entry["idx"]]
-                max_sim_to_sel = max(float(vec @ sv) for sv in selected_vecs)
-                mmr_val = (
-                    (1.0 - diversity_mmr) * entry["score"]
-                    - diversity_mmr * max(0.0, max_sim_to_sel - 0.35)
-                    - col_pen
+        while candidate_cap and len(selected_entries) < limit:
+            best_pos = 0
+            best_mmr = -1e9
+            for pos, entry in enumerate(candidate_cap):
+                cand_item = fspace.items[entry["idx"]]
+                col_pen = (
+                    0.12 * seen_collections[cand_item.collection_id]
+                    if cand_item.collection_id
+                    else 0.0
                 )
-            if mmr_val > best_mmr:
-                best_mmr = mmr_val
-                best_pos = pos
+                if not selected_vecs or diversity_mmr <= 0:
+                    mmr_val = entry["score"] - col_pen
+                else:
+                    vec = fspace.embeddings[entry["idx"]]
+                    max_sim_to_sel = max(float(vec @ sv) for sv in selected_vecs)
+                    mmr_val = (
+                        (1.0 - diversity_mmr) * entry["score"]
+                        - diversity_mmr * max(0.0, max_sim_to_sel - 0.35)
+                        - col_pen
+                    )
+                if mmr_val > best_mmr:
+                    best_mmr = mmr_val
+                    best_pos = pos
 
-        chosen = candidate_cap.pop(best_pos)
-        selected_entries.append(chosen)
-        selected_vecs.append(fspace.embeddings[chosen["idx"]])
-        cid = fspace.items[chosen["idx"]].collection_id
-        if cid:
-            seen_collections[cid] += 1
+            chosen = candidate_cap.pop(best_pos)
+            selected_entries.append(chosen)
+            selected_vecs.append(fspace.embeddings[chosen["idx"]])
+            cid = fspace.items[chosen["idx"]].collection_id
+            if cid:
+                seen_collections[cid] += 1
 
-    provider_map = _load_region_providers(
-        connection,
-        [fspace.items[e["idx"]].media_key for e in selected_entries],
-        region,
-    )
-
-    peak_score = selected_entries[0]["score"] if selected_entries else 1.0
-    results = []
-    for entry in selected_entries:
-        it = fspace.items[entry["idx"]]
-        rel = entry["score"] / max(0.55, peak_score)
-        pct = int(round(62 + min(36.0, rel * 35.0)))
-        badge = (
-            f"{pct}% CineMatch"
-            if mode == "watchlist"
-            else f"{pct}% Taste Match"
+        provider_map = _load_region_providers(
+            connection,
+            [fspace.items[e["idx"]].media_key for e in selected_entries],
+            region,
         )
-        results.append(
-            _serialize_catalog_card(
-                it,
-                match_percent=pct,
-                match_badge=badge,
-                match_reason=entry["reason"],
-                raw_score=entry["score"],
-                island_label=entry["island_label"],
-                providers=provider_map.get(it.media_key),
+
+        peak_score = selected_entries[0]["score"] if selected_entries else 1.0
+        for entry in selected_entries:
+            it = fspace.items[entry["idx"]]
+            rel = entry["score"] / max(0.55, peak_score)
+            pct = int(round(62 + min(36.0, rel * 35.0)))
+            badge = (
+                f"{pct}% CineMatch"
+                if mode == "watchlist"
+                else f"{pct}% Taste Match"
             )
-        )
+            results.append(
+                _serialize_catalog_card(
+                    it,
+                    match_percent=pct,
+                    match_badge=badge,
+                    match_reason=entry["reason"],
+                    raw_score=entry["score"],
+                    island_label=entry["island_label"],
+                    providers=provider_map.get(it.media_key),
+                )
+            )
 
     lanes: list[dict[str, Any]] = []
     if mode == "lanes" and taste_islands:
@@ -1136,7 +1202,6 @@ def recommend_for_user(
                 if len(lane_pool) >= 10:
                     break
 
-            # Fallback for tiny synthetic test catalogs where strict regional/genre pool has <3 items
             if len(lane_pool) < 3:
                 fallback = [
                     (float(e["score"]), e)
@@ -1240,7 +1305,7 @@ def recommend_by_vibe_or_cluster(
 
     candidates: list[tuple[float, int, str]] = []
     for idx, it in enumerate(fspace.items):
-        if it.adult or is_explicit_adult_payload(it.title, None):
+        if it.adult:
             continue
         if cluster_id is not None and (cluster_members is None or it.media_key not in cluster_members):
             continue

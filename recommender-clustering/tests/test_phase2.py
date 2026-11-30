@@ -2,6 +2,7 @@ import gzip
 import json
 import tempfile
 import threading
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -625,6 +626,19 @@ class ClusteringAndRecommenderTests(unittest.TestCase):
         snap = get_cluster_map_snapshot(self.store.connection)
         self.assertTrue(snap["available"])
         self.assertGreaterEqual(len(snap["points"]), 8)
+        expected_count = self.store.connection.execute(
+            """
+            SELECT COUNT(*) FROM media_catalog
+            WHERE tmdb_active = 1 AND COALESCE(adult, 0) = 0
+            """
+        ).fetchone()[0]
+        self.assertEqual(len(snap["points"]), expected_count)
+        self.assertTrue(all("z" in point for point in snap["points"]))
+        self.assertNotIn(999991, {point["tmdbId"] for point in snap["points"]})
+        projection_dirty = self.store.connection.execute(
+            "SELECT value FROM dashboard_state WHERE key = 'cluster_projection_dirty'"
+        ).fetchone()[0]
+        self.assertEqual(projection_dirty, "0")
 
         # Scenario 1: Hybrid Similar Items (excluding same collection by default)
         sim_no_col = recommend_similar_items(
@@ -665,6 +679,62 @@ class ClusteringAndRecommenderTests(unittest.TestCase):
         self.assertGreater(len(vibe["results"]), 0)
         self.assertIn(vibe["results"][0]["tmdbId"], {27205, 157336, 577922, 329865, 95396, 70523})
 
+    def test_failed_projection_preserves_dirty_state_for_retry(self) -> None:
+        with self.store.connection:
+            self.store.connection.execute(
+                "UPDATE dashboard_state SET value = '1' WHERE key = 'cluster_projection_dirty'"
+            )
+
+        with patch(
+            "recommender_clustering.clustering._project_3d",
+            side_effect=RuntimeError("projection failed"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "projection failed"):
+                run_catalog_clustering(self.store, media_filter="all", algorithm="kmeans")
+
+        dirty = self.store.connection.execute(
+            "SELECT value FROM dashboard_state WHERE key = 'cluster_projection_dirty'"
+        ).fetchone()[0]
+        self.assertEqual(dirty, "1")
+
+    def test_cluster_snapshot_has_no_legacy_point_limit(self) -> None:
+        run_id = "uncapped-fixture-run"
+        count = 2_601
+        now = datetime.now(timezone.utc).isoformat()
+        with self.store.connection:
+            self.store.connection.execute(
+                """
+                INSERT INTO cluster_runs (
+                    run_id, media_filter, algorithm, item_count, cluster_count,
+                    noise_count, parameters_json, clusters_summary_json, created_at
+                ) VALUES (?, 'all', 'fixture', ?, 1, 0, '{}', '[]', ?)
+                """,
+                (run_id, count, now),
+            )
+            self.store.connection.executemany(
+                """
+                INSERT INTO media_catalog (media_type, tmdb_id, title, fetched_at)
+                VALUES ('movie', ?, ?, ?)
+                """,
+                [
+                    (300_000 + i, f"Uncapped title {i}", now)
+                    for i in range(count)
+                ],
+            )
+            self.store.connection.executemany(
+                """
+                INSERT INTO media_clusters (
+                    run_id, media_type, tmdb_id, cluster_id, cluster_label,
+                    membership_prob, coord_x, coord_y, coord_z
+                ) VALUES (?, 'movie', ?, 0, 'Fixture cluster', 1.0, 0.1, 0.2, 0.3)
+                """,
+                [(run_id, 300_000 + i) for i in range(count)],
+            )
+
+        snapshot = get_cluster_map_snapshot(self.store.connection)
+        self.assertEqual(len(snapshot["points"]), count)
+        self.assertTrue(all(point["z"] == 0.3 for point in snapshot["points"]))
+
 
 class Phase2DashboardEndpointsTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -683,6 +753,7 @@ class Phase2DashboardEndpointsTests(unittest.TestCase):
                 )
             )
         store.store_tv(sample_tv_payload(95396, "Severance"))
+        run_catalog_clustering(store, media_filter="all", algorithm="kmeans", n_clusters=2)
         store.close()
 
         self.export_path = Path(self.temp_dir.name) / "movie_ids.json"
@@ -712,6 +783,21 @@ class Phase2DashboardEndpointsTests(unittest.TestCase):
     def get_json(self, path: str) -> dict[str, object]:
         with urlopen(f"{self.base_url}{path}", timeout=5) as resp:
             return json.loads(resp.read())
+
+    def wait_for_projection(self, previous_run_id: object = None) -> dict[str, object]:
+        deadline = time.monotonic() + 15
+        status: dict[str, object] = {}
+        while time.monotonic() < deadline:
+            status = self.get_json("/api/clusters/status")
+            if (
+                not status["projectionDirty"]
+                and not status["projectionRunning"]
+                and (previous_run_id is None or status["runId"] != previous_run_id)
+            ):
+                return status
+            time.sleep(0.05)
+        self.fail(f"3D projection did not finish in time: {status}")
+        return status
 
     def test_backup_upload_clustering_tv_detail_and_recommender_endpoints(self) -> None:
         status, imported = self.post_json("/api/cinescope/import", sample_cinescope_backup())
@@ -746,6 +832,28 @@ class Phase2DashboardEndpointsTests(unittest.TestCase):
             "/api/recommendations/similar?" + urlencode({"mediaType": "tv", "tmdbId": 95396})
         )
         self.assertEqual(sim["seed"]["title"], "Severance")
+
+    def test_new_catalog_item_triggers_full_projection_refresh(self) -> None:
+        before = self.get_json("/api/clusters/status")
+        store = CatalogStore(self.db_path, write_lock=self.server.db_write_lock)
+        try:
+            store.store_movie(
+                sample_movie_payload(
+                    104,
+                    "New Catalog Title",
+                    "Newly added animated sci-fi mystery.",
+                    [{"id": 878, "name": "Sci-Fi"}],
+                    [{"id": 60, "name": "space mystery"}],
+                )
+            )
+        finally:
+            store.close()
+
+        self.server._schedule_auto_cluster_refresh()
+        after = self.wait_for_projection(before["runId"])
+        self.assertNotEqual(after["runId"], before["runId"])
+        self.assertFalse(after["projectionDirty"])
+        self.assertEqual(after["itemCount"], before["itemCount"] + 1)
 
     def test_superliked_and_disliked_reactions_for_media_and_people(self) -> None:
         backup = sample_cinescope_backup()
@@ -845,7 +953,9 @@ class Phase2DashboardEndpointsTests(unittest.TestCase):
                 fh.write(line)
 
         self.server.export_directory = exports_dir
+        previous_run = self.get_json("/api/clusters/status")["runId"]
         self.server._run_multi_export_sync("all_entities")
+        self.wait_for_projection(previous_run)
 
         # Movies export path, top overview progress, /api/export, and all 7 cards in /api/exports must match today!
         self.assertEqual(self.server.export_path, curr_movie)

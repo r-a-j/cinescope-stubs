@@ -31,6 +31,9 @@ const state = {
   ingestionStatus: 'idle',
   exportRefreshRunning: false,
   clusterSnapshot: null,
+  clusterProjectionDirty: false,
+  clusterProjectionRunning: false,
+  clusterStatusTimer: null,
   activeGalaxyCluster: null,
   highlightUserLibrary: true,
   recMode: 'discover',
@@ -43,7 +46,13 @@ const state = {
   selectedRunId: null,
   logsTypeFilter: 'all',
   logsStatusFilter: 'all',
-  latestLogText: ''
+  latestLogText: '',
+  pollInFlight: false,
+  pollTick: 0,
+  detailAbortController: null,
+  hasActiveBackup: false,
+  uploadedBackupName: null,
+  lastFailedCount: 0
 };
 
 const CHANGE_CATEGORIES = {
@@ -114,6 +123,7 @@ const elements = {
   backupFileInput: document.querySelector('#backup-file-input'),
   backupUploadLabel: document.querySelector('label[for="backup-file-input"]'),
   hydrateLibraryBtn: document.querySelector('#hydrate-library-btn'),
+  clearBackupBtn: document.querySelector('#clear-backup-btn'),
   userStatsStrip: document.querySelector('#user-stats-strip'),
   tasteIslandsGrid: document.querySelector('#taste-islands-grid'),
   userExtrasBody: document.querySelector('#user-extras-body'),
@@ -125,6 +135,10 @@ const elements = {
   highlightUserToggle: document.querySelector('#highlight-user-toggle'),
   runClusteringBtn: document.querySelector('#run-clustering-btn'),
   clusterCanvas: document.querySelector('#cluster-canvas'),
+  galaxyOrbitBtn: document.querySelector('#galaxy-orbit-btn'),
+  galaxyResetBtn: document.querySelector('#galaxy-reset-btn'),
+  galaxyPointCount: document.querySelector('#galaxy-point-count'),
+  galaxyRefreshState: document.querySelector('#galaxy-refresh-state'),
   galaxyLoader: document.querySelector('#galaxy-loader'),
   galaxyLoaderTitle: document.querySelector('#galaxy-loader-title'),
   galaxyLoaderDetail: document.querySelector('#galaxy-loader-detail'),
@@ -394,7 +408,7 @@ function renderIslandsSkeleton(message = 'Analyzing watch history & Multi-Centro
   }
 }
 
-function setGalaxyLoader(visible, title = 'LOADING CLUSTER GALAXY', detail = '') {
+function setGalaxyLoader(visible, title = 'LOADING 3D GALAXY', detail = '') {
   if (!elements.galaxyLoader) return;
   elements.galaxyLoader.hidden = !visible;
   if (visible) {
@@ -475,8 +489,9 @@ function signalBadgeLabel(signals) {
   return '';
 }
 
-async function loadOverview(silent = false) {
-  const payload = await requestJson('/api/overview', {
+async function loadOverview(silent = false, force = false) {
+  const url = force ? '/api/overview?force=1' : '/api/overview';
+  const payload = await requestJson(url, {
     silent,
     busyLabel: 'Loading catalog overview…'
   });
@@ -853,6 +868,12 @@ function appendSection(container, title, values, modifier, collapseThreshold = 0
 }
 
 async function selectMedia(mediaType, tmdbId, titleHint = '') {
+  if (state.detailAbortController) {
+    state.detailAbortController.abort();
+  }
+  const controller = new AbortController();
+  state.detailAbortController = controller;
+
   state.selectedKey = { mediaType, tmdbId: Number(tmdbId), title: titleHint || '' };
   updateSelectedRowHighlight();
   renderDetailSkeleton(titleHint || `Loading ${mediaType.toUpperCase()} #${tmdbId}…`);
@@ -861,17 +882,21 @@ async function selectMedia(mediaType, tmdbId, titleHint = '') {
     let record;
     try {
       record = await requestJson(`/api/media/${mediaType}/${tmdbId}`, {
-        busyLabel: `Loading ${titleHint || 'record'}…`
+        busyLabel: `Loading ${titleHint || 'record'}…`,
+        signal: controller.signal
       });
     } catch (err) {
+      if (err.name === 'AbortError') return;
       if (mediaType === 'movie' && err.status === 404) {
         record = await requestJson(`/api/movies/${tmdbId}`, {
-          busyLabel: `Loading ${titleHint || 'movie'}…`
+          busyLabel: `Loading ${titleHint || 'movie'}…`,
+          signal: controller.signal
         });
       } else {
         throw err;
       }
     }
+    if (controller.signal.aborted) return;
     state.selectedKey.title = record.title || `#${tmdbId}`;
     renderMediaDetail(record);
     if (state.recMode === 'similar') {
@@ -879,6 +904,7 @@ async function selectMedia(mediaType, tmdbId, titleHint = '') {
     }
     drawGalaxyCanvas();
   } catch (error) {
+    if (error.name === 'AbortError') return;
     showNotice(error.message);
   }
 }
@@ -899,10 +925,13 @@ async function triggerInteraction(mediaType, tmdbId, signalType, clickedButton =
     const record = await requestJson(`/api/media/${mediaType}/${tmdbId}`, { silent: true });
     record.user_signals = result.signals;
     renderMediaDetail(record);
-    // Refresh lightweight views immediately and recompute ML views non-blockingly
-    await Promise.all([loadOverview(true), loadMovies(), loadTables()]);
-    Promise.all([loadUserProfile(false), loadClusters(false)]).then(() => drawGalaxyCanvas()).catch(() => {});
-    loadRecommenderView().catch(() => {});
+    await Promise.all([loadOverview(true, true), loadMovies(), loadTables()]);
+    if (state.hasActiveBackup) {
+      await loadUserProfile(false);
+      Promise.all([loadRecommenderView(), loadClusters(false)])
+        .then(() => drawGalaxyCanvas())
+        .catch(() => {});
+    }
   } catch (error) {
     showNotice(error.message);
     if (clickedButton) clickedButton.disabled = false;
@@ -1165,10 +1194,16 @@ function renderMediaDetail(record) {
     6
   );
 
+  const rawPayload = record.raw_payload || {};
+  const hasRaw = Object.keys(rawPayload).length > 0;
   const rawDetails = node('details', 'detail-raw');
-  rawDetails.append(node('summary', '', 'VIEW FULL TMDB RESPONSE'));
+  rawDetails.append(
+    node('summary', '', hasRaw ? 'VIEW FULL TMDB RESPONSE' : 'RAW TMDB PAYLOAD (COMPACT RECORD)')
+  );
   const rawJson = node('pre');
-  rawJson.textContent = JSON.stringify(record.raw_payload, null, 2);
+  rawJson.textContent = hasRaw
+    ? JSON.stringify(rawPayload, null, 2)
+    : 'Raw JSON blob omitted for this low-signal long-tail record (ds_eligible = 0) to keep 2M+ database size compact.';
   rawDetails.append(rawJson);
   elements.movieDetail.append(rawDetails);
 }
@@ -1178,11 +1213,12 @@ function renderMediaDetail(record) {
 // ==========================================
 async function loadUserProfile(showSkeleton = true) {
   if (!elements.userStatsStrip) return;
-  if (showSkeleton) renderIslandsSkeleton();
+  if (showSkeleton && state.hasActiveBackup) renderIslandsSkeleton();
 
   let profile;
   try {
     profile = await requestJson('/api/cinescope/profile', {
+      silent: !state.hasActiveBackup,
       busyLabel: 'Computing user Taste Islands…'
     });
     state.phase2ApiAvailable = true;
@@ -1197,24 +1233,51 @@ async function loadUserProfile(showSkeleton = true) {
     throw err;
   }
 
-  const c = profile.counts || {};
-  const missingHydration = c.libraryMissingHydration || 0;
-  elements.userProfileBadge.textContent = profile.hasImportedBackup
-    ? `ACTIVE · ${profile.region} · 18+ FILTERED`
-    : 'LOCAL EVENTS';
-  elements.userProfileBadge.className = `status-badge ${profile.hasImportedBackup ? 'completed' : ''}`;
+  state.hasActiveBackup = Boolean(profile.hasImportedBackup && !profile.requiresBackup);
+  state.uploadedBackupName = profile.filename || null;
 
-  if (profile.hasImportedBackup) {
-    elements.userImportTitle.textContent = `${profile.displayName} · CineScope v${profile.appVersion || '2.0'}`;
+  if (!state.hasActiveBackup) {
+    elements.userProfileBadge.textContent = 'NO BACKUP SELECTED';
+    elements.userProfileBadge.className = 'status-badge';
+    elements.userImportTitle.textContent = 'No CineScope Backup Selected';
     elements.userImportSubtitle.textContent =
-      `Exported ${profile.exportedAt ? profile.exportedAt.slice(0, 10) : 'recently'} · ${formatNumber(c.libraryEnriched)}/${formatNumber(c.libraryTotal)} library titles hydrated with full TMDB features`;
+      'Upload a CineScope backup (.json) manually to compute Taste Islands and unlock personalized recommendations.';
+    elements.hydrateLibraryBtn.hidden = true;
+    elements.hydrateLibraryBtn.disabled = true;
+    if (elements.clearBackupBtn) elements.clearBackupBtn.hidden = true;
+    elements.userStatsStrip.replaceChildren();
+    elements.tasteIslandsGrid.replaceChildren(
+      node(
+        'div',
+        'empty-inline',
+        'No backup JSON selected. Upload your CineScope backup above to analyze your watch history and Taste Islands.'
+      )
+    );
+    elements.userExtrasBody.replaceChildren();
+    return;
   }
 
+  const c = profile.counts || {};
+  const missingHydration = c.libraryMissingHydration || 0;
+  elements.userProfileBadge.textContent = `ACTIVE · ${profile.region} · 18+ FILTERED`;
+  elements.userProfileBadge.className = 'status-badge completed';
+
+  const fileTag = state.uploadedBackupName ? ` (${state.uploadedBackupName})` : '';
+  elements.userImportTitle.textContent =
+    `${profile.displayName} · CineScope v${profile.appVersion || '2.0'}${fileTag}`;
+  elements.userImportSubtitle.textContent =
+    `Exported ${profile.exportedAt ? profile.exportedAt.slice(0, 10) : 'recently'} · ${formatNumber(c.libraryEnriched)}/${formatNumber(c.libraryTotal)} library titles hydrated with full TMDB features`;
+
+  elements.hydrateLibraryBtn.hidden = false;
   elements.hydrateLibraryBtn.disabled = missingHydration === 0 || state.ingestionRunning;
   elements.hydrateLibraryBtn.textContent =
     missingHydration > 0
       ? `Hydrate ${formatNumber(missingHydration)} missing titles ↻`
       : 'Library 100% hydrated ✓';
+  if (elements.clearBackupBtn) {
+    elements.clearBackupBtn.hidden = false;
+    elements.clearBackupBtn.disabled = state.ingestionRunning;
+  }
 
   elements.userStatsStrip.replaceChildren();
   const statPairs = [
@@ -1246,7 +1309,7 @@ async function loadUserProfile(showSkeleton = true) {
       node(
         'div',
         'empty-inline',
-        'Import a CineScope backup JSON (or mark catalog titles as Watched/Liked) to compute your Multi-Centroid Taste Islands.'
+        'Backup loaded, but no enriched watched/liked titles were matched in the catalog yet. Click Hydrate missing titles to enrich your library.'
       )
     );
   } else {
@@ -1331,18 +1394,21 @@ async function handleBackupUpload(file) {
     const result = await requestJson('/api/cinescope/import', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(parsedJson),
+      body: JSON.stringify({ backup: parsedJson, filename: file.name }),
       busyLabel: 'Importing CineScope backup…'
     });
+    state.hasActiveBackup = true;
+    state.uploadedBackupName = result.filename || file.name;
     const missing = result.hydration?.totalMissing || 0;
     const adultDropped = result.adultFilteredCount || 0;
     const adultNote = adultDropped > 0 ? ` (${adultDropped} explicit 18+ items excluded)` : '';
     showNotice(
-      `Imported CineScope backup: ${formatNumber(result.totalLibraryTitles)} titles (${result.moviesCount} movies, ${result.tvCount} TV), ${result.favoritePeopleCount} favorite people, ${result.savedUniversesCount + result.savedFranchisesCount} universes/franchises${adultNote}. ${missing > 0 ? `${missing} titles ready for TMDB hydration.` : 'All titles already enriched!'}`
+      `Imported ${state.uploadedBackupName}: ${formatNumber(result.totalLibraryTitles)} titles (${result.moviesCount} movies, ${result.tvCount} TV), ${result.favoritePeopleCount} favorite people, ${result.savedUniversesCount + result.savedFranchisesCount} universes/franchises${adultNote}. ${missing > 0 ? `${missing} titles ready for TMDB hydration.` : 'All titles already enriched!'}`
     );
-    await refreshDashboard();
+    await refreshDashboard(true);
   } catch (error) {
     showNotice(`Backup import failed: ${error.message}`);
+    loadUserProfile(false).catch(() => {});
     loadRunLogs(true).catch(() => {});
   } finally {
     if (elements.backupUploadLabel) elements.backupUploadLabel.classList.remove('is-busy');
@@ -1351,7 +1417,33 @@ async function handleBackupUpload(file) {
   }
 }
 
+async function clearActiveBackup() {
+  showNotice('');
+  if (elements.clearBackupBtn) elements.clearBackupBtn.disabled = true;
+  try {
+    await requestJson('/api/cinescope/clear', {
+      method: 'POST',
+      busyLabel: 'Clearing active backup…'
+    });
+    state.hasActiveBackup = false;
+    state.uploadedBackupName = null;
+    await Promise.all([loadOverview(true, true), loadUserProfile(false)]);
+    await Promise.all([
+      loadRecommenderView(),
+      loadClusters(false),
+      loadDiagnostics(true)
+    ]);
+  } catch (error) {
+    showNotice(error.message);
+    if (elements.clearBackupBtn) elements.clearBackupBtn.disabled = false;
+  }
+}
+
 async function startLibraryHydration() {
+  if (!state.hasActiveBackup) {
+    showNotice('Upload a CineScope backup JSON first to hydrate your library.');
+    return;
+  }
   elements.hydrateLibraryBtn.disabled = true;
   elements.hydrateLibraryBtn.textContent = 'Starting TMDB hydration…';
   showNotice('');
@@ -1375,19 +1467,59 @@ async function startLibraryHydration() {
 }
 
 // ==========================================
-// 2D CLUSTER GALAXY (HTML5 CANVAS)
+// 3D CLUSTER GALAXY (WEBGL2 + COLUMNAR BUFFERS)
 // ==========================================
+let galaxyClusterLabels = new Map();
+
+function galaxyPointCount(snapshot = state.clusterSnapshot) {
+  if (!snapshot) return 0;
+  if (snapshot.columns) return snapshot.columns.count || 0;
+  return snapshot.points ? snapshot.points.length : 0;
+}
+
+function getGalaxyPoint(index, snapshot = state.clusterSnapshot) {
+  if (!snapshot || index < 0) return null;
+  if (snapshot.columns) {
+    const c = snapshot.columns;
+    if (index >= (c.count || 0)) return null;
+    const cid = c.clusterId[index];
+    const ucode = c.userState[index];
+    return {
+      mediaType: c.mediaType[index] === 1 ? 'tv' : 'movie',
+      tmdbId: c.tmdbId[index],
+      clusterId: cid,
+      clusterLabel: galaxyClusterLabels.get(Number(cid)) || 'Unclustered',
+      x: c.x[index],
+      y: c.y[index],
+      z: c.z[index],
+      title: c.title[index],
+      year: c.year[index],
+      weightedRating: c.weightedRating[index],
+      posterPath: c.posterPath ? (c.posterPath[index] || null) : null,
+      userState: ucode === 1 ? 'watched' : ucode === 2 ? 'watchlist' : null
+    };
+  }
+  return snapshot.points?.[index] || null;
+}
+
 async function loadClusters(showOverlay = true) {
   if (!elements.clusterCanvas || !state.phase2ApiAvailable) return;
   const mediaFilter = elements.clusterMediaSelect?.value || 'all';
   if (showOverlay) {
-    setGalaxyLoader(true, 'LOADING CLUSTER GALAXY', 'Reading 2D UMAP coordinates & thematic micro-clusters…');
+    setGalaxyLoader(true, 'LOADING 3D GALAXY', 'Loading the 3D cluster projection…');
   }
   try {
     const snapshot = await requestJson(`/api/clusters?mediaType=${mediaFilter}`, {
-      busyLabel: 'Loading 2D cluster map…'
+      busyLabel: 'Loading 3D cluster galaxy…'
     });
     state.clusterSnapshot = snapshot;
+    galaxyTooltipPointIndex = -1;
+    state.clusterProjectionDirty = Boolean(snapshot.projectionDirty);
+    state.clusterProjectionRunning = Boolean(snapshot.projectionRunning);
+    galaxyClusterLabels = new Map(
+      (snapshot.clusters || []).map((cl) => [Number(cl.clusterId), cl.label])
+    );
+    const totalPts = galaxyPointCount(snapshot);
 
     if (elements.clusterFilter) {
       const prev = elements.clusterFilter.value;
@@ -1401,9 +1533,19 @@ async function loadClusters(showOverlay = true) {
     }
 
     if (!snapshot.available || !snapshot.run) {
-      elements.clusterMetaBadge.textContent = 'Click Recompute clusters to project catalog';
+      elements.clusterMetaBadge.textContent = 'Not computed yet';
       elements.clusterPills.replaceChildren();
+      if (elements.galaxyPointCount) elements.galaxyPointCount.textContent = '0 TITLES';
+      if (elements.galaxyRefreshState) {
+        elements.galaxyRefreshState.textContent = snapshot.projectionRunning
+          ? 'BUILDING PROJECTION'
+          : snapshot.projectionDirty
+            ? 'READY TO RECOMPUTE'
+            : 'NO PROJECTION YET';
+      }
       drawGalaxyCanvas();
+      if (snapshot.projectionRunning) startClusterStatusPolling();
+      else stopClusterStatusPolling();
       return;
     }
 
@@ -1414,12 +1556,22 @@ async function loadClusters(showOverlay = true) {
         : '';
     elements.clusterMetaBadge.textContent =
       `${r.algorithm.toUpperCase()} · ${formatNumber(r.clusterCount)} clusters · ${formatNumber(r.itemCount)} titles${silPart}`;
+    if (elements.galaxyPointCount) {
+      elements.galaxyPointCount.textContent = `${formatNumber(totalPts)} TITLES`;
+    }
+    if (elements.galaxyRefreshState) {
+      elements.galaxyRefreshState.textContent = snapshot.projectionRunning
+        ? 'UPDATING CATALOG'
+        : snapshot.projectionDirty
+          ? 'NEW DATA · CLICK RECOMPUTE'
+          : 'COLUMNAR · GPU RENDERED';
+    }
 
     elements.clusterPills.replaceChildren();
     const allPill = node(
       'button',
       `cluster-pill${state.activeGalaxyCluster === null ? ' active' : ''}`,
-      `All (${formatNumber(snapshot.points.length)})`
+      `All titles (${formatNumber(totalPts)})`
     );
     allPill.type = 'button';
     allPill.addEventListener('click', () => {
@@ -1427,7 +1579,7 @@ async function loadClusters(showOverlay = true) {
       state.clusterFilter = '';
       if (elements.clusterFilter) elements.clusterFilter.value = '';
       renderClusterPillSelection();
-      drawGalaxyCanvas();
+      flyGalaxyTo(0, 0, 0, 3.25);
       loadMovies().catch(() => {});
     });
     elements.clusterPills.append(allPill);
@@ -1450,13 +1602,18 @@ async function loadClusters(showOverlay = true) {
         if (elements.clusterFilter) elements.clusterFilter.value = state.clusterFilter;
         state.page = 1;
         renderClusterPillSelection();
-        drawGalaxyCanvas();
+        flyGalaxyToCluster(state.activeGalaxyCluster);
         loadMovies().catch(() => {});
       });
       elements.clusterPills.append(pill);
     }
 
     drawGalaxyCanvas();
+    if (snapshot.projectionRunning) {
+      startClusterStatusPolling();
+    } else {
+      stopClusterStatusPolling();
+    }
   } finally {
     setGalaxyLoader(false);
   }
@@ -1473,206 +1630,757 @@ function renderClusterPillSelection() {
   }
 }
 
-let renderedPointsCache = [];
-
-function drawGalaxyCanvas() {
-  const canvas = elements.clusterCanvas;
-  if (!canvas) return;
-  const rect = canvas.getBoundingClientRect();
-  const dpr = window.devicePixelRatio || 1;
-  const width = Math.max(320, Math.floor(rect.width || 860));
-  const height = Math.max(280, Math.floor(rect.height || 390));
-  if (canvas.width !== width * dpr || canvas.height !== height * dpr) {
-    canvas.width = width * dpr;
-    canvas.height = height * dpr;
+const galaxyVertexShader = `#version 300 es
+precision highp float;
+layout(location = 0) in vec3 a_position;
+layout(location = 1) in vec4 a_color;
+layout(location = 2) in float a_size;
+layout(location = 3) in int a_clusterId;
+uniform float u_yaw;
+uniform float u_pitch;
+uniform float u_distance;
+uniform vec3 u_target;
+uniform float u_aspect;
+uniform float u_pixelRatio;
+uniform int u_selectedIndex;
+uniform int u_pickMode;
+out vec4 v_color;
+flat out int v_clusterId;
+flat out uint v_id;
+flat out int v_selected;
+void main() {
+  vec3 pos = a_position - u_target;
+  float cy = cos(u_yaw);
+  float sy = sin(u_yaw);
+  float cp = cos(u_pitch);
+  float sp = sin(u_pitch);
+  vec3 rotated = vec3(
+    pos.x * cy - pos.z * sy,
+    pos.x * sy * sp + pos.y * cp + pos.z * cy * sp,
+    pos.x * sy * cp - pos.y * sp + pos.z * cy * cp
+  );
+  float depth = u_distance - rotated.z;
+  if (depth <= 0.08) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    gl_PointSize = 0.0;
+    return;
   }
-  const ctx = canvas.getContext('2d');
-  ctx.save();
-  ctx.scale(dpr, dpr);
-  ctx.clearRect(0, 0, width, height);
+  float focal = 1.65;
+  gl_Position = vec4(
+    rotated.x * focal / u_aspect,
+    rotated.y * focal,
+    depth * 1.0134 - 0.1611,
+    depth
+  );
+  gl_PointSize = clamp(a_size * u_pixelRatio * 2.2 / depth, 2.0, 18.0);
+  if (u_pickMode == 1) gl_PointSize = min(gl_PointSize * 1.6, 24.0);
+  if (gl_VertexID == u_selectedIndex) gl_PointSize = min(gl_PointSize * 1.8, 20.0);
+  v_selected = gl_VertexID == u_selectedIndex ? 1 : 0;
+  v_color = v_selected == 1 ? vec4(1.0) : a_color;
+  v_clusterId = a_clusterId;
+  v_id = uint(gl_VertexID) + 1u;
+}
+`;
 
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.04)';
-  ctx.lineWidth = 1;
-  for (let gx = 1; gx < 6; gx++) {
-    const x = (width / 6) * gx;
-    ctx.beginPath();
-    ctx.moveTo(x, 0);
-    ctx.lineTo(x, height);
-    ctx.stroke();
-  }
-  for (let gy = 1; gy < 4; gy++) {
-    const y = (height / 4) * gy;
-    ctx.beginPath();
-    ctx.moveTo(0, y);
-    ctx.lineTo(width, y);
-    ctx.stroke();
-  }
-
-  const snap = state.clusterSnapshot;
-  renderedPointsCache = [];
-  if (!snap || !snap.available || !snap.points || snap.points.length === 0) {
-    ctx.fillStyle = '#888888';
-    ctx.font = '12px Inter, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText(
-      'Click "Recompute clusters" above to project Movies & TV into 2D space.',
-      width / 2,
-      height / 2
+const galaxyFragmentShader = `#version 300 es
+precision highp float;
+precision highp int;
+in vec4 v_color;
+flat in int v_clusterId;
+flat in uint v_id;
+flat in int v_selected;
+uniform int u_activeCluster;
+uniform int u_pickMode;
+out vec4 outColor;
+void main() {
+  float radius = length(gl_PointCoord - vec2(0.5)) * 2.0;
+  if (radius > 1.0) discard;
+  if (u_pickMode == 1) {
+    if (u_activeCluster != -2 && v_clusterId != u_activeCluster) discard;
+    uint id = v_id;
+    outColor = vec4(
+      float(id & 255u) / 255.0,
+      float((id >> 8u) & 255u) / 255.0,
+      float((id >> 16u) & 255u) / 255.0,
+      float((id >> 24u) & 255u) / 255.0
     );
-    ctx.restore();
+    return;
+  }
+  float alpha = v_color.a;
+  if (u_activeCluster != -2 && v_clusterId != u_activeCluster && v_selected == 0) alpha *= 0.09;
+  float glow = exp(-radius * 4.2);
+  float core = 1.0 - smoothstep(0.15, 1.0, radius);
+  outColor = vec4(
+    v_color.rgb * (0.72 + core * 1.1),
+    alpha * (0.32 + glow * 0.68)
+  );
+}
+`;
+
+const GALAXY_MIN_DISTANCE = 0.35;
+const GALAXY_MAX_DISTANCE = 8.5;
+const galaxyCamera = {
+  yaw: -0.5,
+  pitch: 0.3,
+  distance: 3.25,
+  target: [0, 0, 0],
+  orbit: true
+};
+let galaxyFlyFrame = 0;
+let galaxyDragMode = null;
+let galaxyTooltipPointIndex = -1;
+const galaxyBuffers = {};
+let galaxyGl = null;
+let galaxyRendererUnavailable = false;
+let galaxyRenderFailed = false;
+let galaxyProgram = null;
+let galaxyUniforms = null;
+let galaxyPickingTarget = null;
+let galaxyUploadedSnapshot = null;
+let galaxyUploadedHighlightState = null;
+let galaxyUploadedSelectionKey = null;
+let galaxySelectedIndex = -1;
+let galaxyAnimationFrame = 0;
+let galaxyLastFrameTime = 0;
+let galaxyPointer = null;
+let galaxyLastHitIndex = -1;
+let galaxyDragging = false;
+let galaxyMovedDuringDrag = false;
+let galaxyHoverFramePending = false;
+
+function createGalaxyShader(gl, type, source) {
+  const shader = gl.createShader(type);
+  if (!shader) throw new Error('WebGL could not allocate a cluster shader.');
+  gl.shaderSource(shader, source);
+  gl.compileShader(shader);
+  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+    const message = gl.getShaderInfoLog(shader) || 'Unknown shader compilation error.';
+    gl.deleteShader(shader);
+    throw new Error(`3D galaxy shader compilation failed: ${message}`);
+  }
+  return shader;
+}
+
+function initializeGalaxyRenderer() {
+  if (galaxyGl) return true;
+  if (galaxyRendererUnavailable || galaxyRenderFailed) return false;
+  const canvas = elements.clusterCanvas;
+  if (!canvas) return false;
+  const gl = canvas.getContext('webgl2', { alpha: true, antialias: true, premultipliedAlpha: false });
+  if (!gl) {
+    galaxyRendererUnavailable = true;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.fillStyle = '#a8a8b4';
+      ctx.font = '14px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('This browser does not support WebGL2.', canvas.width / 2, canvas.height / 2);
+    }
+    if (elements.galaxyRefreshState) elements.galaxyRefreshState.textContent = 'WEBGL2 UNAVAILABLE';
+    return false;
+  }
+
+  const vertex = createGalaxyShader(gl, gl.VERTEX_SHADER, galaxyVertexShader);
+  const fragment = createGalaxyShader(gl, gl.FRAGMENT_SHADER, galaxyFragmentShader);
+  const program = gl.createProgram();
+  if (!program) throw new Error('WebGL could not allocate the cluster program.');
+  gl.attachShader(program, vertex);
+  gl.attachShader(program, fragment);
+  gl.linkProgram(program);
+  gl.deleteShader(vertex);
+  gl.deleteShader(fragment);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+    const message = gl.getProgramInfoLog(program) || 'Unknown program link error.';
+    gl.deleteProgram(program);
+    throw new Error(`3D galaxy program linking failed: ${message}`);
+  }
+
+  galaxyGl = gl;
+  galaxyProgram = program;
+  galaxyUniforms = {
+    yaw: gl.getUniformLocation(program, 'u_yaw'),
+    pitch: gl.getUniformLocation(program, 'u_pitch'),
+    distance: gl.getUniformLocation(program, 'u_distance'),
+    target: gl.getUniformLocation(program, 'u_target'),
+    aspect: gl.getUniformLocation(program, 'u_aspect'),
+    pixelRatio: gl.getUniformLocation(program, 'u_pixelRatio'),
+    selectedIndex: gl.getUniformLocation(program, 'u_selectedIndex'),
+    activeCluster: gl.getUniformLocation(program, 'u_activeCluster'),
+    pickMode: gl.getUniformLocation(program, 'u_pickMode')
+  };
+  for (const name of ['position', 'color', 'size', 'cluster']) {
+    galaxyBuffers[name] = gl.createBuffer();
+    if (!galaxyBuffers[name]) throw new Error(`WebGL could not allocate the ${name} buffer.`);
+  }
+  return true;
+}
+
+function parseGalaxyColor(value) {
+  const match = /^#?([0-9a-f]{6})$/i.exec(value || '');
+  if (!match) return [120, 160, 255];
+  const hex = match[1];
+  return [
+    Number.parseInt(hex.slice(0, 2), 16),
+    Number.parseInt(hex.slice(2, 4), 16),
+    Number.parseInt(hex.slice(4, 6), 16)
+  ];
+}
+
+function pointMatchesSelection(point) {
+  return Boolean(point && state.selectedKey) &&
+    state.selectedKey.tmdbId === point.tmdbId &&
+    state.selectedKey.mediaType === point.mediaType;
+}
+
+function uploadGalaxyPoints() {
+  const gl = galaxyGl;
+  const snapshot = state.clusterSnapshot;
+  if (!gl || !snapshot) return;
+  const count = galaxyPointCount(snapshot);
+  const cols = snapshot.columns;
+  const selectionKey = state.selectedKey
+    ? `${state.selectedKey.mediaType}:${state.selectedKey.tmdbId}`
+    : '';
+  if (galaxyUploadedSnapshot === snapshot && galaxyUploadedHighlightState === state.highlightUserLibrary) {
+    if (galaxyUploadedSelectionKey !== selectionKey) {
+      galaxySelectedIndex = -1;
+      if (state.selectedKey) {
+        const selIsTv = state.selectedKey.mediaType === 'tv' ? 1 : 0;
+        const selId = state.selectedKey.tmdbId;
+        for (let i = 0; i < count; i++) {
+          if (cols) {
+            if (cols.tmdbId[i] === selId && cols.mediaType[i] === selIsTv) {
+              galaxySelectedIndex = i;
+              break;
+            }
+          } else if (pointMatchesSelection(snapshot.points[i])) {
+            galaxySelectedIndex = i;
+            break;
+          }
+        }
+      }
+      galaxyUploadedSelectionKey = selectionKey;
+    }
     return;
   }
 
-  const pad = 28;
-  const toScreenX = (x) => pad + ((x + 1) / 2) * (width - pad * 2);
-  const toScreenY = (y) => pad + ((1 - (y + 1) / 2)) * (height - pad * 2);
+  const positions = new Float32Array(count * 3);
+  const colors = new Uint8Array(count * 4);
+  const sizes = new Float32Array(count);
+  const clusters = new Int32Array(count);
+  const basePointSize = count > 100_000
+    ? 2.4
+    : count > 30_000
+      ? 2.8
+      : count > 10_000
+        ? 3.4
+        : count > 1_000
+          ? 4.8
+          : 8.0;
+  galaxySelectedIndex = -1;
 
-  for (const pt of snap.points) {
-    const dimmed =
-      state.activeGalaxyCluster !== null && pt.clusterId !== state.activeGalaxyCluster;
-    const sx = toScreenX(pt.x);
-    const sy = toScreenY(pt.y);
-    const isUser = state.highlightUserLibrary && Boolean(pt.userState);
-    const isSelected =
-      Boolean(state.selectedKey) &&
-      state.selectedKey.tmdbId === pt.tmdbId &&
-      state.selectedKey.mediaType === pt.mediaType;
-
-    renderedPointsCache.push({ pt, sx, sy });
-
-    if (isUser || isSelected) continue;
-    ctx.globalAlpha = dimmed ? 0.1 : 0.68;
-    ctx.fillStyle = clusterColor(pt.clusterId);
-    ctx.beginPath();
-    ctx.arc(sx, sy, pt.mediaType === 'tv' ? 3.2 : 2.5, 0, Math.PI * 2);
-    ctx.fill();
-  }
-
-  for (const { pt, sx, sy } of renderedPointsCache) {
-    const isUser = state.highlightUserLibrary && Boolean(pt.userState);
-    const isSelected =
-      Boolean(state.selectedKey) &&
-      state.selectedKey.tmdbId === pt.tmdbId &&
-      state.selectedKey.mediaType === pt.mediaType;
-    if (!isUser && !isSelected) continue;
-
-    const dimmed =
-      state.activeGalaxyCluster !== null &&
-      pt.clusterId !== state.activeGalaxyCluster &&
-      !isSelected;
-    ctx.globalAlpha = dimmed ? 0.25 : 0.98;
-    const radius = isSelected ? 6.5 : pt.userState === 'watched' ? 4.4 : 3.8;
-    ctx.fillStyle = isSelected
-      ? '#ffffff'
-      : pt.userState === 'watched'
-        ? '#f5c518'
-        : '#e50914';
-    ctx.beginPath();
-    ctx.arc(sx, sy, radius, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.lineWidth = isSelected ? 2 : 1;
-    ctx.strokeStyle = isSelected ? '#e50914' : '#000000';
-    ctx.stroke();
-  }
-
-  ctx.globalAlpha = 0.86;
-  ctx.font = '600 9.5px Inter, sans-serif';
-  ctx.textAlign = 'center';
-  const shownClusters = (snap.clusters || []).slice(0, 10);
-  for (const cl of shownClusters) {
-    if (state.activeGalaxyCluster !== null && cl.clusterId !== state.activeGalaxyCluster) {
-      continue;
+  for (let i = 0; i < count; i++) {
+    let x, y, z, cid, ustate, mtype, tid;
+    if (cols) {
+      x = cols.x[i] || 0;
+      y = cols.y[i] || 0;
+      z = cols.z[i] || 0;
+      cid = cols.clusterId[i];
+      const ucode = cols.userState[i];
+      ustate = ucode === 1 ? 'watched' : ucode === 2 ? 'watchlist' : null;
+      mtype = cols.mediaType[i] === 1 ? 'tv' : 'movie';
+      tid = cols.tmdbId[i];
+    } else {
+      const point = snapshot.points[i];
+      x = Number(point.x) || 0;
+      y = Number(point.y) || 0;
+      z = Number(point.z) || 0;
+      cid = Number(point.clusterId);
+      ustate = point.userState;
+      mtype = point.mediaType;
+      tid = point.tmdbId;
     }
-    const cx = toScreenX(cl.centroidX || 0);
-    const cy = toScreenY(cl.centroidY || 0);
-    const shortLabel = cl.label.split(' · ')[0];
-    const metrics = ctx.measureText(shortLabel);
-    const bw = metrics.width + 10;
-    ctx.fillStyle = 'rgba(8, 8, 10, 0.80)';
-    ctx.fillRect(cx - bw / 2, cy - 17, bw, 14);
-    ctx.fillStyle = '#ececec';
-    ctx.fillText(shortLabel, cx, cy - 7);
+
+    positions[i * 3] = x;
+    positions[i * 3 + 1] = y;
+    positions[i * 3 + 2] = z;
+    clusters[i] = Number(cid);
+
+    let color;
+    if (state.highlightUserLibrary && ustate === 'watched') color = [245, 197, 24];
+    else if (state.highlightUserLibrary && ustate === 'watchlist') color = [229, 9, 20];
+    else color = parseGalaxyColor(clusterColor(cid));
+    colors.set([...color, ustate && state.highlightUserLibrary ? 255 : 218], i * 4);
+    sizes[i] = ustate && state.highlightUserLibrary ? basePointSize * 1.45 : basePointSize;
+
+    if (
+      galaxySelectedIndex < 0 &&
+      state.selectedKey &&
+      state.selectedKey.tmdbId === tid &&
+      state.selectedKey.mediaType === mtype
+    ) {
+      galaxySelectedIndex = i;
+    }
   }
 
-  ctx.restore();
+  const attributes = [
+    ['position', positions, 0, 3, gl.FLOAT, false],
+    ['color', colors, 1, 4, gl.UNSIGNED_BYTE, true],
+    ['size', sizes, 2, 1, gl.FLOAT, false],
+    ['cluster', clusters, 3, 1, gl.INT, false]
+  ];
+  for (const [name, data, location, attrCount, type, normalized] of attributes) {
+    gl.bindBuffer(gl.ARRAY_BUFFER, galaxyBuffers[name]);
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(location);
+    if (name === 'cluster') gl.vertexAttribIPointer(location, attrCount, type, 0, 0);
+    else gl.vertexAttribPointer(location, attrCount, type, normalized, 0, 0);
+  }
+  galaxyUploadedSnapshot = snapshot;
+  galaxyUploadedHighlightState = state.highlightUserLibrary;
+  galaxyUploadedSelectionKey = selectionKey;
+  if (elements.galaxyPointCount) elements.galaxyPointCount.textContent = `${formatNumber(count)} TITLES`;
+}
+
+function ensureGalaxyPickingTarget() {
+  const gl = galaxyGl;
+  const canvas = elements.clusterCanvas;
+  if (!gl || !canvas) return null;
+  if (galaxyPickingTarget && galaxyPickingTarget.width === canvas.width && galaxyPickingTarget.height === canvas.height) {
+    return galaxyPickingTarget;
+  }
+  if (galaxyPickingTarget) {
+    gl.deleteTexture(galaxyPickingTarget.texture);
+    gl.deleteRenderbuffer(galaxyPickingTarget.depth);
+    gl.deleteFramebuffer(galaxyPickingTarget.framebuffer);
+  }
+  const framebuffer = gl.createFramebuffer();
+  const texture = gl.createTexture();
+  const depth = gl.createRenderbuffer();
+  if (!framebuffer || !texture || !depth) throw new Error('WebGL could not allocate the picking buffer.');
+  gl.bindTexture(gl.TEXTURE_2D, texture);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, canvas.width, canvas.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  gl.bindRenderbuffer(gl.RENDERBUFFER, depth);
+  gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, canvas.width, canvas.height);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+  gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth);
+  if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+    throw new Error('WebGL could not create the galaxy picking framebuffer.');
+  }
+  galaxyPickingTarget = { framebuffer, texture, depth, width: canvas.width, height: canvas.height };
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  return galaxyPickingTarget;
+}
+
+function galaxyActiveClusterId() {
+  return state.activeGalaxyCluster === null ? -2 : Number(state.activeGalaxyCluster);
+}
+
+function drawGalaxyPass(pickMode = false) {
+  const gl = galaxyGl;
+  const canvas = elements.clusterCanvas;
+  const snapshot = state.clusterSnapshot;
+  if (!gl || !canvas) return;
+  const rect = canvas.getBoundingClientRect();
+  const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+  const width = Math.max(1, Math.floor((rect.width || 900) * pixelRatio));
+  const height = Math.max(1, Math.floor((rect.height || 540) * pixelRatio));
+  if (canvas.width !== width || canvas.height !== height) {
+    canvas.width = width;
+    canvas.height = height;
+    galaxyPickingTarget = null;
+  }
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, pickMode ? ensureGalaxyPickingTarget()?.framebuffer || null : null);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.clearColor(0, 0, 0, 0);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  const count = galaxyPointCount(snapshot);
+  if (!count) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    return;
+  }
+  gl.useProgram(galaxyProgram);
+  gl.uniform1f(galaxyUniforms.yaw, galaxyCamera.yaw);
+  gl.uniform1f(galaxyUniforms.pitch, galaxyCamera.pitch);
+  gl.uniform1f(galaxyUniforms.distance, galaxyCamera.distance);
+  gl.uniform3f(
+    galaxyUniforms.target,
+    galaxyCamera.target[0],
+    galaxyCamera.target[1],
+    galaxyCamera.target[2]
+  );
+  gl.uniform1f(galaxyUniforms.aspect, canvas.width / canvas.height);
+  gl.uniform1f(galaxyUniforms.pixelRatio, pixelRatio);
+  gl.uniform1i(galaxyUniforms.selectedIndex, galaxySelectedIndex);
+  gl.uniform1i(galaxyUniforms.activeCluster, galaxyActiveClusterId());
+  gl.uniform1i(galaxyUniforms.pickMode, pickMode ? 1 : 0);
+  gl.enable(gl.DEPTH_TEST);
+  gl.depthFunc(gl.LEQUAL);
+  if (pickMode) gl.disable(gl.BLEND);
+  else {
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+  }
+  gl.drawArrays(gl.POINTS, 0, count);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+}
+
+function drawGalaxyCanvas() {
+  try {
+    if (!initializeGalaxyRenderer()) {
+      if (galaxyRendererUnavailable && galaxyCamera.orbit) setGalaxyOrbit(false);
+      return;
+    }
+    uploadGalaxyPoints();
+    drawGalaxyPass(false);
+  } catch (error) {
+    galaxyRenderFailed = true;
+    window.cancelAnimationFrame(galaxyAnimationFrame);
+    galaxyCamera.orbit = false;
+    if (elements.galaxyOrbitBtn) {
+      elements.galaxyOrbitBtn.textContent = 'Orbit: off';
+      elements.galaxyOrbitBtn.setAttribute('aria-pressed', 'false');
+    }
+    if (elements.galaxyRefreshState) elements.galaxyRefreshState.textContent = 'RENDERER ERROR';
+    showNotice(error.message);
+  }
+}
+
+function setGalaxyOrbit(enabled) {
+  galaxyCamera.orbit = enabled;
+  if (elements.galaxyOrbitBtn) {
+    elements.galaxyOrbitBtn.textContent = `Orbit: ${enabled ? 'on' : 'off'}`;
+    elements.galaxyOrbitBtn.setAttribute('aria-pressed', String(enabled));
+  }
+  window.cancelAnimationFrame(galaxyAnimationFrame);
+  galaxyLastFrameTime = 0;
+  if (enabled) {
+    const animate = (time) => {
+      if (!galaxyCamera.orbit) return;
+      if (!galaxyLastFrameTime || time - galaxyLastFrameTime >= 33) {
+        if (galaxyLastFrameTime) galaxyCamera.yaw += Math.min(time - galaxyLastFrameTime, 50) * 0.000035;
+        galaxyLastFrameTime = time;
+        drawGalaxyCanvas();
+      }
+      galaxyAnimationFrame = window.requestAnimationFrame(animate);
+    };
+    galaxyAnimationFrame = window.requestAnimationFrame(animate);
+  } else {
+    drawGalaxyCanvas();
+  }
+}
+
+function pickGalaxyPoint(clientX, clientY) {
+  const gl = galaxyGl;
+  const canvas = elements.clusterCanvas;
+  const snapshot = state.clusterSnapshot;
+  const count = galaxyPointCount(snapshot);
+  if (!gl || !canvas || !count) return -1;
+  uploadGalaxyPoints();
+  const target = ensureGalaxyPickingTarget();
+  drawGalaxyPass(true);
+  const rect = canvas.getBoundingClientRect();
+  const px = Math.max(0, Math.min(canvas.width - 1, Math.floor((clientX - rect.left) * canvas.width / rect.width)));
+  const py = Math.max(0, Math.min(canvas.height - 1, canvas.height - 1 - Math.floor((clientY - rect.top) * canvas.height / rect.height)));
+  const pixel = new Uint8Array(4);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, target.framebuffer);
+  gl.readPixels(px, py, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  const id = pixel[0] + pixel[1] * 256 + pixel[2] * 65536 + pixel[3] * 16777216;
+  return id > 0 && id <= count ? id - 1 : -1;
+}
+
+function cancelGalaxyFly() {
+  if (galaxyFlyFrame) {
+    window.cancelAnimationFrame(galaxyFlyFrame);
+    galaxyFlyFrame = 0;
+  }
+}
+
+function flyGalaxyTo(tx, ty, tz, targetDistance = 1.4, durationMs = 460) {
+  cancelGalaxyFly();
+  const startTarget = [...galaxyCamera.target];
+  const startDist = galaxyCamera.distance;
+  const clampedDist = Math.max(GALAXY_MIN_DISTANCE, Math.min(GALAXY_MAX_DISTANCE, targetDistance));
+  const startTime = performance.now();
+
+  const step = (now) => {
+    const t = Math.min(1, (now - startTime) / durationMs);
+    const ease = 1 - Math.pow(1 - t, 3);
+    galaxyCamera.target = [
+      startTarget[0] + (tx - startTarget[0]) * ease,
+      startTarget[1] + (ty - startTarget[1]) * ease,
+      startTarget[2] + (tz - startTarget[2]) * ease
+    ];
+    galaxyCamera.distance = startDist + (clampedDist - startDist) * ease;
+    drawGalaxyCanvas();
+    if (t < 1) {
+      galaxyFlyFrame = window.requestAnimationFrame(step);
+    } else {
+      galaxyFlyFrame = 0;
+    }
+  };
+  galaxyFlyFrame = window.requestAnimationFrame(step);
+}
+
+function flyGalaxyToCluster(clusterId) {
+  if (clusterId === null || clusterId === undefined) {
+    flyGalaxyTo(0, 0, 0, 3.25);
+    return;
+  }
+  const cluster = (state.clusterSnapshot?.clusters || []).find(
+    (c) => Number(c.clusterId) === Number(clusterId)
+  );
+  if (cluster && cluster.centroidX !== undefined) {
+    flyGalaxyTo(
+      Number(cluster.centroidX) || 0,
+      Number(cluster.centroidY) || 0,
+      Number(cluster.centroidZ) || 0,
+      1.35
+    );
+  } else {
+    drawGalaxyCanvas();
+  }
+}
+
+function showGalaxyTooltip(pointIndex, clientX, clientY) {
+  const tooltip = elements.galaxyTooltip;
+  const canvas = elements.clusterCanvas;
+  const point = getGalaxyPoint(pointIndex);
+  if (!tooltip || !canvas || !point) {
+    galaxyTooltipPointIndex = -1;
+    if (tooltip) tooltip.hidden = true;
+    return;
+  }
+
+  if (pointIndex !== galaxyTooltipPointIndex) {
+    galaxyTooltipPointIndex = pointIndex;
+    const posterWrap = node('div', 'galaxy-tooltip-poster-wrap');
+    const appendPlaceholder = () => {
+      posterWrap.replaceChildren(
+        node('span', 'galaxy-tooltip-poster-empty', point.mediaType === 'tv' ? 'TV' : '▤')
+      );
+    };
+    if (point.posterPath) {
+      const img = document.createElement('img');
+      img.className = 'galaxy-tooltip-poster';
+      img.src = `${TMDB_IMAGE_BASE}/w92${point.posterPath}`;
+      img.alt = '';
+      img.addEventListener('error', appendPlaceholder);
+      posterWrap.append(img);
+    } else {
+      appendPlaceholder();
+    }
+
+    const copy = node('div', 'galaxy-tooltip-copy');
+    copy.append(
+      node('strong', '', `${point.title} (${point.year || '—'})`),
+      node(
+        'small',
+        '',
+        `${point.mediaType.toUpperCase()} · WR ${point.weightedRating ? Number(point.weightedRating).toFixed(1) : '—'}${point.userState ? ` · ★ ${point.userState.toUpperCase()}` : ''}`
+      ),
+      node('small', 'galaxy-tooltip-cluster', point.clusterLabel)
+    );
+    tooltip.replaceChildren(posterWrap, copy);
+  }
+
+  const rect = canvas.getBoundingClientRect();
+  const mx = clientX - rect.left;
+  const my = clientY - rect.top;
+  const tipWidth = 288;
+  const tipHeight = 82;
+  const left = mx + 16 + tipWidth > rect.width ? Math.max(8, mx - tipWidth - 12) : Math.max(8, mx + 14);
+  const top = Math.min(rect.height - tipHeight - 8, Math.max(8, my - 36));
+  tooltip.style.left = `${left}px`;
+  tooltip.style.top = `${top}px`;
+  tooltip.hidden = false;
 }
 
 function setupGalaxyInteractions() {
   const canvas = elements.clusterCanvas;
   if (!canvas) return;
+  canvas.addEventListener('contextmenu', (event) => event.preventDefault());
+  canvas.addEventListener('pointerdown', (event) => {
+    if (event.button !== 0 && event.button !== 1 && event.button !== 2) return;
+    cancelGalaxyFly();
+    galaxyDragging = true;
+    galaxyDragMode = (event.button === 2 || event.button === 1 || event.shiftKey) ? 'pan' : 'orbit';
+    galaxyMovedDuringDrag = false;
+    galaxyPointer = { x: event.clientX, y: event.clientY };
+    canvas.setPointerCapture(event.pointerId);
+    canvas.classList.add('is-dragging');
+    setGalaxyOrbit(false);
+  });
+  canvas.addEventListener('pointermove', (event) => {
+    if (galaxyDragging && galaxyPointer) {
+      const dx = event.clientX - galaxyPointer.x;
+      const dy = event.clientY - galaxyPointer.y;
+      if (Math.abs(dx) + Math.abs(dy) > 2) galaxyMovedDuringDrag = true;
+      galaxyPointer = { x: event.clientX, y: event.clientY };
 
-  const findNearestPoint = (evt) => {
-    const rect = canvas.getBoundingClientRect();
-    const mx = evt.clientX - rect.left;
-    const my = evt.clientY - rect.top;
-    let best = null;
-    let bestDist2 = 120;
-    for (const item of renderedPointsCache) {
-      if (
-        state.activeGalaxyCluster !== null &&
-        item.pt.clusterId !== state.activeGalaxyCluster
-      ) {
-        continue;
+      if (galaxyDragMode === 'pan') {
+        const cy = Math.cos(galaxyCamera.yaw);
+        const sy = Math.sin(galaxyCamera.yaw);
+        const cp = Math.cos(galaxyCamera.pitch);
+        const sp = Math.sin(galaxyCamera.pitch);
+        const panScale = galaxyCamera.distance * 0.0014;
+        const clamp = (v) => Math.max(-1.25, Math.min(1.25, v));
+        // Move pivot opposite camera-right (dx) and along camera-up (dy)
+        galaxyCamera.target[0] = clamp(
+          galaxyCamera.target[0] - dx * panScale * cy + dy * panScale * sy * sp
+        );
+        galaxyCamera.target[1] = clamp(
+          galaxyCamera.target[1] + dy * panScale * cp
+        );
+        galaxyCamera.target[2] = clamp(
+          galaxyCamera.target[2] + dx * panScale * sy + dy * panScale * cy * sp
+        );
+      } else {
+        galaxyCamera.yaw += dx * 0.006;
+        galaxyCamera.pitch = Math.max(-1.35, Math.min(1.35, galaxyCamera.pitch + dy * 0.006));
       }
-      const dx = item.sx - mx;
-      const dy = item.sy - my;
-      const d2 = dx * dx + dy * dy;
-      if (d2 < bestDist2) {
-        bestDist2 = d2;
-        best = { ...item, mx, my, rect };
-      }
-    }
-    return best;
-  };
 
-  canvas.addEventListener('mousemove', (evt) => {
-    const hit = findNearestPoint(evt);
-    if (!hit) {
+      drawGalaxyCanvas();
+      galaxyTooltipPointIndex = -1;
       elements.galaxyTooltip.hidden = true;
       return;
     }
-    const { pt, mx, my, rect } = hit;
-    elements.galaxyTooltip.replaceChildren(
-      node('strong', '', `${pt.title} (${pt.year || '—'})`),
-      node(
-        'small',
-        '',
-        `${pt.mediaType.toUpperCase()} · WR ${pt.weightedRating ? Number(pt.weightedRating).toFixed(1) : '—'}${pt.userState ? ` · ★ ${pt.userState.toUpperCase()}` : ''}`
-      ),
-      node('small', '', pt.clusterLabel)
-    );
-    elements.galaxyTooltip.style.left = `${Math.min(rect.width - 235, Math.max(8, mx + 12))}px`;
-    elements.galaxyTooltip.style.top = `${Math.max(8, my - 46)}px`;
-    elements.galaxyTooltip.hidden = false;
+    galaxyPointer = { x: event.clientX, y: event.clientY };
+    if (galaxyHoverFramePending) return;
+    galaxyHoverFramePending = true;
+    window.requestAnimationFrame(() => {
+      galaxyHoverFramePending = false;
+      if (!galaxyDragging && galaxyPointer) {
+        galaxyLastHitIndex = pickGalaxyPoint(galaxyPointer.x, galaxyPointer.y);
+        showGalaxyTooltip(galaxyLastHitIndex, galaxyPointer.x, galaxyPointer.y);
+      }
+    });
   });
-
-  canvas.addEventListener('mouseleave', () => {
-    elements.galaxyTooltip.hidden = true;
-  });
-
-  canvas.addEventListener('click', (evt) => {
-    const hit = findNearestPoint(evt);
-    if (hit) {
-      selectMedia(hit.pt.mediaType, hit.pt.tmdbId, hit.pt.title);
+  const finishDrag = () => {
+    galaxyDragging = false;
+    galaxyPointer = null;
+    canvas.classList.remove('is-dragging');
+  };
+  canvas.addEventListener('pointerup', finishDrag);
+  canvas.addEventListener('pointercancel', finishDrag);
+  canvas.addEventListener('pointerleave', () => {
+    if (!galaxyDragging) {
+      galaxyPointer = null;
+      galaxyLastHitIndex = -1;
+      elements.galaxyTooltip.hidden = true;
     }
   });
+  canvas.addEventListener('wheel', (event) => {
+    event.preventDefault();
+    const zoomFactor = Math.exp(event.deltaY * 0.0012);
+    galaxyCamera.distance = Math.max(
+      GALAXY_MIN_DISTANCE,
+      Math.min(GALAXY_MAX_DISTANCE, galaxyCamera.distance * zoomFactor)
+    );
+    drawGalaxyCanvas();
+  }, { passive: false });
+  canvas.addEventListener('keydown', (event) => {
+    let handled = true;
+    if (event.key === 'ArrowLeft') galaxyCamera.yaw -= 0.12;
+    else if (event.key === 'ArrowRight') galaxyCamera.yaw += 0.12;
+    else if (event.key === 'ArrowUp') galaxyCamera.pitch = Math.max(-1.35, galaxyCamera.pitch - 0.12);
+    else if (event.key === 'ArrowDown') galaxyCamera.pitch = Math.min(1.35, galaxyCamera.pitch + 0.12);
+    else if (event.key === '+' || event.key === '=') {
+      galaxyCamera.distance = Math.max(GALAXY_MIN_DISTANCE, galaxyCamera.distance * 0.88);
+    } else if (event.key === '-' || event.key === '_') {
+      galaxyCamera.distance = Math.min(GALAXY_MAX_DISTANCE, galaxyCamera.distance / 0.88);
+    }
+    else if (event.key === 'Home') {
+      galaxyCamera.yaw = -0.5;
+      galaxyCamera.pitch = 0.3;
+      galaxyCamera.distance = 3.25;
+    } else handled = false;
+    if (handled) {
+      event.preventDefault();
+      setGalaxyOrbit(false);
+    }
+  });
+  canvas.addEventListener('click', (event) => {
+    if (galaxyMovedDuringDrag) {
+      galaxyMovedDuringDrag = false;
+      return;
+    }
+    if (galaxyDragging) return;
+    const index = pickGalaxyPoint(event.clientX, event.clientY);
+    const point = getGalaxyPoint(index);
+    if (point) selectMedia(point.mediaType, point.tmdbId, point.title);
+  });
+  if (elements.galaxyOrbitBtn) {
+    elements.galaxyOrbitBtn.addEventListener('click', () => setGalaxyOrbit(!galaxyCamera.orbit));
+  }
+  if (elements.galaxyResetBtn) {
+    elements.galaxyResetBtn.addEventListener('click', () => {
+      galaxyCamera.yaw = -0.5;
+      galaxyCamera.pitch = 0.3;
+      galaxyCamera.distance = 3.25;
+      setGalaxyOrbit(true);
+    });
+  }
+  window.addEventListener('resize', drawGalaxyCanvas);
+  setGalaxyOrbit(galaxyCamera.orbit);
+}
 
-  window.addEventListener('resize', () => drawGalaxyCanvas());
+async function pollClusterStatus() {
+  if (!state.clusterStatusTimer || !state.phase2ApiAvailable) return;
+  try {
+    const status = await requestJson('/api/clusters/status', { silent: true });
+    state.clusterProjectionDirty = Boolean(status.projectionDirty);
+    state.clusterProjectionRunning = Boolean(status.projectionRunning);
+    if (elements.galaxyRefreshState) {
+      elements.galaxyRefreshState.textContent = status.projectionRunning
+        ? 'UPDATING CATALOG'
+        : status.projectionDirty
+          ? 'NEW DATA · CLICK RECOMPUTE'
+          : 'COLUMNAR · GPU RENDERED';
+    }
+    if (!status.projectionRunning) {
+      stopClusterStatusPolling();
+      if (status.available) await loadClusters(false);
+      else {
+        if (elements.clusterMetaBadge) elements.clusterMetaBadge.textContent = 'No projection available';
+        if (elements.galaxyRefreshState) elements.galaxyRefreshState.textContent = 'NO PROJECTION YET';
+      }
+    }
+  } catch (error) {
+    stopClusterStatusPolling();
+    showNotice(`Could not check the 3D projection status: ${error.message}`);
+  }
+}
+
+function startClusterStatusPolling() {
+  if (state.clusterStatusTimer) return;
+  state.clusterStatusTimer = window.setInterval(pollClusterStatus, 2500);
+  pollClusterStatus();
+}
+
+function stopClusterStatusPolling() {
+  if (!state.clusterStatusTimer) return;
+  window.clearInterval(state.clusterStatusTimer);
+  state.clusterStatusTimer = null;
 }
 
 async function triggerClusteringRun() {
   elements.runClusteringBtn.disabled = true;
-  elements.runClusteringBtn.textContent = 'Computing UMAP + clusters…';
+  elements.runClusteringBtn.textContent = 'Computing clusters…';
   showNotice('');
   const algorithm = elements.clusterAlgoSelect?.value || 'hdbscan';
-  const mediaFilter = elements.clusterMediaSelect?.value || 'all';
   const gran = Number(elements.clusterParamSelect?.value || 22);
   const nClusters = gran <= 14 ? 18 : gran >= 35 ? 10 : 14;
 
   setGalaxyLoader(
     true,
-    `RUNNING ${algorithm.toUpperCase()} + 2D UMAP`,
-    'Building TF-IDF/SVD embeddings, projecting 2D manifold, and auto-labeling cinema micro-clusters…'
+    `RUNNING ${algorithm.toUpperCase()} + 3D PROJECTION`,
+    'Embedding and clustering top DS-eligible movies and TV titles in 3D…'
   );
   try {
     await requestJson('/api/clusters/run', {
@@ -1680,18 +2388,19 @@ async function triggerClusteringRun() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         algorithm,
-        mediaFilter,
+        mediaFilter: 'all',
         minClusterSize: gran,
         nClusters,
         assignOutliers: true,
-        dsOnly: true
+        dsOnly: true,
+        maxItems: 100000
       }),
-      busyLabel: 'Computing UMAP + HDBSCAN clusters…'
+      busyLabel: 'Computing 3D clusters…'
     });
     state.activeGalaxyCluster = null;
     await Promise.all([
       loadClusters(false),
-      loadOverview(true),
+      loadOverview(true, true),
       loadMovies(),
       loadTables(),
       loadRecommenderView(),
@@ -1793,6 +2502,22 @@ function buildRecCard(item) {
   return card;
 }
 
+function renderBackupRequiredPrompt() {
+  const promptBox = node('div', 'empty-inline');
+  promptBox.append(
+    node(
+      'p',
+      '',
+      'No personal backup JSON is selected. Upload a CineScope backup file manually to compute Personal Picks, Swimlanes, and Watchlist rankings.'
+    )
+  );
+  const uploadBtn = node('button', 'primary-button', 'Upload CineScope backup JSON ↑');
+  uploadBtn.type = 'button';
+  uploadBtn.addEventListener('click', () => elements.backupFileInput?.click());
+  promptBox.append(uploadBtn);
+  elements.recResultsBody.replaceChildren(promptBox);
+}
+
 async function loadRecommenderView() {
   if (!elements.recResultsBody || !state.phase2ApiAvailable) return;
   const mode = state.recMode;
@@ -1848,6 +2573,11 @@ async function loadRecommenderView() {
     return;
   }
 
+  if (!state.hasActiveBackup) {
+    renderBackupRequiredPrompt();
+    return;
+  }
+
   const skelMsg =
     mode === 'lanes'
       ? 'Synthesizing personalized CineScope Swimlanes from your Taste Islands…'
@@ -1864,6 +2594,12 @@ async function loadRecommenderView() {
   const payload = await requestJson(`/api/recommendations/personal?${params}`, {
     busyLabel: 'Scoring personal recommendations…'
   });
+
+  if (payload.requiresBackup) {
+    state.hasActiveBackup = false;
+    renderBackupRequiredPrompt();
+    return;
+  }
 
   if (mode === 'lanes') {
     elements.recResultsBody.replaceChildren();
@@ -2012,7 +2748,7 @@ async function loadExportsHub() {
       elements.exportsHubGrid.append(card);
     }
   } catch {
-    // Ignore if Phase 1 server process is still active
+    // Ignore if server process has not been restarted yet
   }
 }
 
@@ -2136,18 +2872,21 @@ function updateOperationButtons() {
     elements.bannerStopBtn.disabled = state.ingestionStatus !== 'running';
   }
   elements.refreshExport.disabled = state.ingestionRunning || state.exportRefreshRunning;
+  if (elements.clearBackupBtn && !elements.clearBackupBtn.hidden) {
+    elements.clearBackupBtn.disabled = state.ingestionRunning;
+  }
   if (elements.retryFailedBtn && state.lastFailedCount !== undefined) {
     elements.retryFailedBtn.disabled =
       state.ingestionRunning || state.exportRefreshRunning || state.lastFailedCount === 0;
   }
 }
 
-async function refreshDashboard() {
+async function refreshDashboard(force = false) {
   if (elements.refreshButton) elements.refreshButton.classList.add('spinning');
   try {
-    // Stage 1: Paint fast SQLite catalog & overview panels immediately (<50ms)
+    // Stage 1: Paint fast SQLite catalog & overview panels immediately
     await Promise.all([
-      loadOverview(),
+      loadOverview(false, force),
       loadTables(),
       loadGenres(),
       loadMovies(),
@@ -2155,11 +2894,11 @@ async function refreshDashboard() {
       refreshExport(true)
     ]);
 
-    // Stage 2: Load ML-backed panels progressively with their own skeleton loaders
+    // Stage 2: Load user profile first so hasActiveBackup is known and SVD builds at most once
+    await loadUserProfile(false);
     await Promise.all([
-      loadUserProfile(true),
-      loadClusters(true),
       loadRecommenderView(),
+      loadClusters(true),
       loadExportsHub(),
       loadDiagnostics(true),
       loadRunLogs(true)
@@ -2185,7 +2924,7 @@ async function loadDiagnostics(silent = true) {
     const bits = [
       d.sqliteQuickCheckOk && d.foreignKeyViolations === 0 ? 'SQLite WAL & FK OK' : 'SQLite check warning',
       `${formatNumber(failedTotal)} retryable failed`,
-      `${formatNumber(d.libraryPending + d.libraryFailed)} library pending/failed`
+      `${formatNumber((d.libraryPending || 0) + (d.libraryFailed || 0))} library pending/failed`
     ];
     if (d.libraryUnavailableOnTmdb > 0) {
       bits.push(`${formatNumber(d.libraryUnavailableOnTmdb)} 404/rejected on TMDB`);
@@ -2218,7 +2957,7 @@ async function triggerDatabaseHeal() {
       `Database verified (${d.sqliteQuickCheckOk ? 'SQLite OK' : 'Warning'}): reset ${h.strandedReset || 0} stranded fetches, healed ${h.backfilledFetchedState || 0} unindexed & ${h.phantomFetchedCleared || 0} phantom states. ${d.failedRetryable || 0} retryable failed records.`
     );
     await Promise.all([
-      loadOverview(true),
+      loadOverview(true, true),
       loadDiagnostics(true),
       loadTables(),
       loadUserProfile(false),
@@ -2638,13 +3377,18 @@ function buildIngestionRequestPayload() {
 }
 
 async function startBatch() {
+  const payload = buildIngestionRequestPayload();
+  if (payload.mode === 'hydrate_library' && !state.hasActiveBackup) {
+    showNotice('Upload a CineScope backup JSON first before hydrating the user library.');
+    return;
+  }
   elements.runBatch.disabled = true;
   showNotice('');
   try {
     await requestJson('/api/ingestion/start', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(buildIngestionRequestPayload()),
+      body: JSON.stringify(payload),
       busyLabel: 'Starting TMDB extraction…'
     });
     await Promise.all([refreshIngestion(), loadRunLogs(true)]);
@@ -2656,16 +3400,24 @@ async function startBatch() {
 
 async function stopExtraction() {
   elements.stopBatch.disabled = true;
+  if (elements.bannerStopBtn) elements.bannerStopBtn.disabled = true;
   showNotice('');
   try {
     await requestJson('/api/ingestion/stop', {
       method: 'POST',
       busyLabel: 'Stopping extraction…'
     });
-    await Promise.all([refreshIngestion(), loadRunLogs(true)]);
+    state.ingestionStatus = 'stopping';
+    elements.ingestionStatus.textContent = 'STOPPING';
+    elements.ingestionStatus.className = 'status-badge stopping';
+    elements.ingestionActivityLabel.textContent = 'STOPPING';
+    elements.ingestionSummary.textContent =
+      'Waiting for the current request to finish safely';
+    updateOperationButtons();
   } catch (error) {
     showNotice(error.message);
     elements.stopBatch.disabled = false;
+    if (elements.bannerStopBtn) elements.bannerStopBtn.disabled = false;
   }
 }
 
@@ -2712,7 +3464,7 @@ function setupSidebarNavigation() {
 
 elements.refreshButton.addEventListener('click', () => {
   showNotice('');
-  refreshDashboard();
+  refreshDashboard(true);
 });
 elements.previousPage.addEventListener('click', () => {
   state.page = Math.max(1, state.page - 1);
@@ -2800,6 +3552,9 @@ if (elements.backupFileInput) {
 }
 if (elements.hydrateLibraryBtn) {
   elements.hydrateLibraryBtn.addEventListener('click', startLibraryHydration);
+}
+if (elements.clearBackupBtn) {
+  elements.clearBackupBtn.addEventListener('click', clearActiveBackup);
 }
 
 if (elements.runClusteringBtn) {
@@ -2953,52 +3708,49 @@ if (elements.copyRunLogBtn) {
 }
 
 async function pollLiveStatus() {
+  if (state.pollInFlight) return;
+  state.pollInFlight = true;
+  state.pollTick += 1;
+
   const prevIngestion = state.ingestionRunning;
   const prevExport = state.exportRefreshRunning;
   try {
-    await Promise.all([
-      loadOverview(true),
-      refreshIngestion(true),
-      refreshExport(true)
-    ]);
+    // Keep active polling to 2 lightweight endpoints so browser sockets stay free for Stop & clicks
+    const tasks = [refreshIngestion(true), refreshExport(true)];
+    if (state.ingestionRunning && state.pollTick % 5 === 0) {
+      tasks.push(loadOverview(true));
+    }
+    await Promise.all(tasks);
 
-    if (state.exportRefreshRunning) {
+    if (state.exportRefreshRunning && state.pollTick % 2 === 0) {
       await Promise.all([loadExportsHub(), loadRunLogs(true)]);
     } else if (prevExport && !state.exportRefreshRunning) {
-      // Export sync just finished: synchronize top progress banner, 7-exports grid, tables, catalog & logs!
       await Promise.all([
-        loadOverview(true),
+        loadOverview(true, true),
         refreshExport(true),
         loadExportsHub(),
-        loadTables(),
-        loadGenres(),
-        loadMovies(),
         loadRunLogs(true)
       ]);
+      await Promise.all([loadTables(), loadGenres(), loadMovies()]);
     }
 
-    if (state.ingestionRunning) {
+    if (state.ingestionRunning && state.pollTick % 5 === 0) {
       await loadRunLogs(true);
     } else if (prevIngestion && !state.ingestionRunning) {
-      // Extraction or library hydration just finished: synchronize all catalog, user, diagnostics & ML views!
-      await Promise.all([
-        loadOverview(true),
-        loadDiagnostics(true),
-        loadTables(),
-        loadGenres(),
-        loadMovies(),
-        loadUserProfile(false),
-        loadRecommenderView(),
-        loadClusters(false),
-        loadRunLogs(true)
-      ]);
+      // Stagger post-stop updates instead of firing 9 heavy requests simultaneously
+      await Promise.all([loadOverview(true, true), loadMovies(), loadRunLogs(true)]);
+      await Promise.all([loadDiagnostics(true), loadTables(), loadGenres()]);
+      await loadUserProfile(false);
+      await Promise.all([loadRecommenderView(), loadClusters(false)]);
     }
   } catch {
     // Silent background poll resilience
+  } finally {
+    state.pollInFlight = false;
   }
 }
 
 setupSidebarNavigation();
 setupGalaxyInteractions();
-refreshDashboard();
+refreshDashboard(false);
 window.setInterval(pollLiveStatus, 3000);

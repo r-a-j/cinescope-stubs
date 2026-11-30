@@ -275,19 +275,20 @@
                   <div class="eyebrow">02 <span class="eyebrow-line"></span> CINESCOPE USER BACKUP &amp; TASTE DNA</div>
                   <h2>Personal taste profile &amp; islands</h2>
                 </div>
-                <span id="user-profile-badge" class="status-badge">NO BACKUP</span>
+                <span id="user-profile-badge" class="status-badge">NO BACKUP SELECTED</span>
               </div>
               <div class="user-import-bar">
                 <div class="user-import-copy">
-                  <strong id="user-import-title">Import CineScope Backup (.json)</strong>
-                  <span id="user-import-subtitle">Supports v2.0+ modern &amp; legacy exports: Movies, TV Series, Favorite People, Universes, TV Progress &amp; Search History.</span>
+                  <strong id="user-import-title">No CineScope Backup Selected</strong>
+                  <span id="user-import-subtitle">Upload a CineScope backup (.json) manually to compute Taste Islands and unlock personalized recommendations.</span>
                 </div>
                 <div class="user-import-actions">
                   <label class="file-upload-btn" for="backup-file-input">
                     <span>Upload backup JSON ↑</span>
                     <input id="backup-file-input" type="file" accept=".json,application/json" hidden>
                   </label>
-                  <button id="hydrate-library-btn" class="secondary-button" type="button" disabled>Hydrate missing titles</button>
+                  <button id="hydrate-library-btn" class="secondary-button" type="button" disabled hidden>Hydrate missing titles</button>
+                  <button id="clear-backup-btn" class="secondary-button" type="button" hidden>Clear backup ✕</button>
                 </div>
               </div>
               <div id="user-stats-strip" class="user-stats-strip"></div>
@@ -297,7 +298,7 @@
                   <small id="islands-subtitle">Distinct sub-profiles learned from watched, completed TV &amp; high-intent picks</small>
                 </div>
                 <div id="taste-islands-grid" class="taste-islands-grid">
-                  <div class="empty-inline">Import a CineScope backup or mark catalog items as Watched/Liked to discover Taste Islands.</div>
+                  <div class="empty-inline">No backup JSON selected. Upload your CineScope backup above to analyze your watch history and Taste Islands.</div>
                 </div>
               </div>
               <details class="user-extras-drawer">
@@ -309,17 +310,17 @@
             <section id="clusters" class="panel cluster-panel">
               <div class="panel-heading">
                 <div>
-                  <div class="eyebrow">03 <span class="eyebrow-line"></span> UMAP + HDBSCAN MANIFOLD</div>
-                  <h2>2D Cinema &amp; TV Cluster Galaxy</h2>
+                  <div class="eyebrow">03 <span class="eyebrow-line"></span> DS-ELIGIBLE 3D MANIFOLD</div>
+                  <h2>3D Cinema &amp; TV Galaxy</h2>
                 </div>
                 <span id="cluster-meta-badge" class="result-count">Not computed yet</span>
               </div>
               <div class="cluster-toolbar">
                 <select id="cluster-algo-select" aria-label="Clustering algorithm">
-                  <option value="hdbscan" selected>HDBSCAN (Auto density micro-clusters)</option>
-                  <option value="kmeans">K-Means (Balanced K partitions)</option>
+                  <option value="hdbscan" selected>Auto density clusters · scales to 100k DS titles</option>
+                  <option value="kmeans">K-Means partitions</option>
                 </select>
-                <select id="cluster-media-select" aria-label="Cluster media scope">
+                <select id="cluster-media-select" aria-label="Filter displayed media">
                   <option value="all" selected>Movies + TV Series</option>
                   <option value="movie">Movies only</option>
                   <option value="tv">TV Series only</option>
@@ -333,17 +334,23 @@
                   <input id="highlight-user-toggle" type="checkbox" checked>
                   <span>Highlight my library ★</span>
                 </label>
+                <button id="galaxy-orbit-btn" class="secondary-button compact-secondary" type="button" aria-pressed="true">Orbit: on</button>
+                <button id="galaxy-reset-btn" class="secondary-button compact-secondary" type="button">Reset view</button>
                 <button id="run-clustering-btn" class="primary-button compact-primary" type="button">Recompute clusters <span>✦</span></button>
               </div>
               <div class="galaxy-stage">
-                <canvas id="cluster-canvas" width="900" height="440" aria-label="2D UMAP movie and TV cluster scatter plot"></canvas>
+                <canvas id="cluster-canvas" width="1200" height="720" tabindex="0" aria-keyshortcuts="ArrowLeft ArrowRight ArrowUp ArrowDown + - Home" aria-label="Interactive 3D UMAP movie and TV cluster galaxy. Use arrow keys to orbit, plus and minus to zoom, or Home to reset."></canvas>
+                <div class="galaxy-hud" aria-live="polite">
+                  <span id="galaxy-point-count">0 TITLES</span>
+                  <span id="galaxy-refresh-state">COLUMNAR · GPU RENDERED</span>
+                </div>
                 <div id="galaxy-loader" class="galaxy-loader" role="status" aria-live="polite" hidden>
                   <span class="orbital-spinner" aria-hidden="true"></span>
                   <strong id="galaxy-loader-title">PROJECTING MANIFOLD</strong>
-                  <small id="galaxy-loader-detail">Computing 2D UMAP coordinates &amp; micro-clusters…</small>
+                  <small id="galaxy-loader-detail">Embedding and clustering top DS-eligible titles in 3D…</small>
                 </div>
                 <div id="galaxy-tooltip" class="galaxy-tooltip" hidden></div>
-                <div class="galaxy-legend-hint">Gold ★ = Watched · Crimson ● = Watchlist · Click any point to inspect</div>
+                <div class="galaxy-legend-hint">Drag / arrows orbit · Right-drag / Shift+drag pan · Scroll / ± zoom · Home reset · Click pill to fly · Hover / click inspect · Gold ★ watched · Crimson ● watchlist</div>
               </div>
               <div id="cluster-pills" class="cluster-pills"></div>
             </section>
@@ -382,7 +389,7 @@
                 </label>
               </div>
               <div id="rec-results-body" class="rec-results-body">
-                <div class="empty-inline">Computing personalized recommendations…</div>
+                <div class="empty-inline">No personal backup JSON selected. Upload a CineScope backup above, or switch to Similar / Semantic Vibe Search.</div>
               </div>
             </section>
 

@@ -1,8 +1,11 @@
 import argparse
+import gzip
 import json
 import logging
+import re
 import sqlite3
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -149,10 +152,34 @@ def _readonly_connection(path: Path) -> sqlite3.Connection:
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA query_only = ON")
     connection.execute("PRAGMA busy_timeout = 30000")
+    connection.execute("PRAGMA cache_size = -32768")
+    connection.execute("PRAGMA temp_store = MEMORY")
+    connection.execute("PRAGMA mmap_size = 536870912")
     return connection
 
 
-def _catalog_summary(connection: sqlite3.Connection) -> dict[str, Any]:
+def _read_row_counts(connection: sqlite3.Connection) -> dict[str, int]:
+    has_table = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'table_row_counts'"
+    ).fetchone()
+    if not has_table:
+        return {}
+    return {
+        row["table_name"]: int(row["row_count"])
+        for row in connection.execute("SELECT table_name, row_count FROM table_row_counts")
+    }
+
+
+def _build_fts5_query(search: str) -> str | None:
+    tokens = re.findall(r"[^\W_]+", search, flags=re.UNICODE)
+    if not tokens:
+        return None
+    return " AND ".join(f'"{tok}"*' for tok in tokens[:8])
+
+
+def _catalog_summary(
+    connection: sqlite3.Connection, *, active_user_id: str | None = None
+) -> dict[str, Any]:
     row = connection.execute(
         """
         SELECT
@@ -169,15 +196,27 @@ def _catalog_summary(connection: sqlite3.Connection) -> dict[str, Any]:
             SUM(CASE WHEN release_date IS NOT NULL AND release_date <> '' THEN 1 ELSE 0 END)
                 AS titles_with_release_date
         FROM media_catalog
-        WHERE COALESCE(adult, 0) = 0
+        WHERE adult = 0
         """
     ).fetchone()
     cluster_count_row = connection.execute(
         "SELECT cluster_count FROM cluster_runs ORDER BY created_at DESC LIMIT 1"
     ).fetchone()
-    user_lib_count = connection.execute(
-        "SELECT COUNT(*) FROM user_media_library WHERE user_id = 'local' AND COALESCE(is_adult, 0) = 0"
-    ).fetchone()[0]
+    user_lib_count = (
+        connection.execute(
+            "SELECT COUNT(*) FROM user_media_library WHERE user_id = ? AND COALESCE(is_adult, 0) = 0",
+            (active_user_id,),
+        ).fetchone()[0]
+        if active_user_id
+        else 0
+    )
+
+    row_counts = _read_row_counts(connection)
+
+    def fast_count(table_name: str) -> int:
+        if table_name in row_counts:
+            return row_counts[table_name]
+        return connection.execute(f"SELECT COUNT(*) FROM {table_name}").fetchone()[0]
 
     return {
         "movies": row["movies"] or 0,
@@ -190,13 +229,11 @@ def _catalog_summary(connection: sqlite3.Connection) -> dict[str, Any]:
         "averageRating": row["average_rating"],
         "overviewCoverage": row["titles_with_overview"] or 0,
         "releaseDateCoverage": row["titles_with_release_date"] or 0,
-        "genreLinks": connection.execute("SELECT COUNT(*) FROM media_genres").fetchone()[0],
-        "keywordLinks": connection.execute("SELECT COUNT(*) FROM media_keywords").fetchone()[0],
-        "creditLinks": connection.execute("SELECT COUNT(*) FROM media_credits").fetchone()[0],
-        "people": connection.execute("SELECT COUNT(*) FROM people").fetchone()[0],
-        "recommendationEdges": connection.execute(
-            "SELECT COUNT(*) FROM media_edges"
-        ).fetchone()[0],
+        "genreLinks": fast_count("media_genres"),
+        "keywordLinks": fast_count("media_keywords"),
+        "creditLinks": fast_count("media_credits"),
+        "people": fast_count("people"),
+        "recommendationEdges": fast_count("media_edges"),
         "interactionEvents": connection.execute(
             "SELECT COUNT(*) FROM interaction_events"
         ).fetchone()[0],
@@ -291,7 +328,24 @@ class DashboardServer(ThreadingHTTPServer):
         self.ingestion_lock = threading.Lock()
         self.operation_lock = threading.Lock()
         self.clustering_lock = threading.Lock()
+        self.cluster_refresh_thread_lock = threading.Lock()
+        self.cluster_refresh_thread: threading.Thread | None = None
+        self.cluster_refresh_retry_after = 0.0
         self.db_write_lock = threading.Lock()
+
+        # Session-scoped backup state: no personal backup is active by default
+        self.active_backup_user_id: str | None = None
+        self.active_backup_filename: str | None = None
+
+        # Short-TTL response & metadata caches to keep 2M+ row queries sub-second
+        self._cache_lock = threading.Lock()
+        self._overview_cache: dict[str, Any] | None = None
+        self._overview_cache_ts: float = 0.0
+        self._comparison_cache: dict[str, Any] | None = None
+        self._comparison_cache_key: str | None = None
+        self._status_counts_cache: dict[str, int] | None = None
+        self._status_counts_ts: float = 0.0
+
         # Always ensure database, schema, and crash-recovery reconciliation run cleanly on startup.
         store = CatalogStore(self.database_path, write_lock=self.db_write_lock)
         try:
@@ -349,6 +403,155 @@ class DashboardServer(ThreadingHTTPServer):
             "runId": None,
         }
         super().__init__(server_address, DashboardHandler)
+        self._schedule_auto_cluster_refresh()
+
+    def invalidate_caches(self, *, include_comparison: bool = False) -> None:
+        with self._cache_lock:
+            self._overview_cache = None
+            self._overview_cache_ts = 0.0
+            self._status_counts_cache = None
+            self._status_counts_ts = 0.0
+            if include_comparison:
+                self._comparison_cache = None
+                self._comparison_cache_key = None
+
+    def cached_overview_payload(self, *, force: bool = False) -> dict[str, Any]:
+        now = time.monotonic()
+        if not force:
+            with self._cache_lock:
+                if self._overview_cache is not None and (now - self._overview_cache_ts) < 15.0:
+                    return {
+                        **self._overview_cache,
+                        "ingestion": self.ingestion_snapshot(),
+                    }
+
+        connection = _readonly_connection(self.database_path)
+        try:
+            summary = _catalog_summary(
+                connection, active_user_id=self.active_backup_user_id
+            )
+            statuses = {
+                row["status"]: row["count"]
+                for row in connection.execute(
+                    "SELECT status, COUNT(*) AS count FROM ingestion_state GROUP BY status"
+                )
+            }
+        finally:
+            connection.close()
+        progress = self.progress_snapshot()
+        base = {
+            "database": self.database_path.name,
+            "catalog": summary,
+            "progress": progress,
+            "ingestionStatuses": statuses,
+        }
+        with self._cache_lock:
+            self._overview_cache = base
+            self._overview_cache_ts = time.monotonic()
+            self._status_counts_cache = statuses
+            self._status_counts_ts = self._overview_cache_ts
+        return {**base, "ingestion": self.ingestion_snapshot()}
+
+    def cached_ingestion_status_counts(
+        self, connection: sqlite3.Connection, *, active: bool
+    ) -> dict[str, int]:
+        now = time.monotonic()
+        ttl = 10.0 if active else 3.0
+        with self._cache_lock:
+            if self._status_counts_cache is not None and (now - self._status_counts_ts) < ttl:
+                return dict(self._status_counts_cache)
+        counts = {
+            row["status"]: row["count"]
+            for row in connection.execute(
+                "SELECT status, COUNT(*) AS count FROM ingestion_state GROUP BY status"
+            )
+        }
+        with self._cache_lock:
+            self._status_counts_cache = counts
+            self._status_counts_ts = time.monotonic()
+        return dict(counts)
+
+    def _cluster_projection_state(self) -> tuple[bool, bool, int]:
+        connection = sqlite3.connect(self.database_path, timeout=30)
+        try:
+            row = connection.execute(
+                "SELECT value FROM dashboard_state WHERE key = 'cluster_projection_dirty'"
+            ).fetchone()
+            has_run = connection.execute("SELECT 1 FROM cluster_runs LIMIT 1").fetchone()
+            active_count = connection.execute(
+                """
+                SELECT COUNT(*) FROM media_catalog
+                WHERE tmdb_active = 1 AND adult = 0
+                """
+            ).fetchone()[0]
+            return bool(row and row[0] == "1"), has_run is not None, int(active_count)
+        finally:
+            connection.close()
+
+    def _set_cluster_projection_dirty(self) -> None:
+        connection = sqlite3.connect(self.database_path, timeout=30)
+        try:
+            with connection:
+                connection.execute(
+                    """
+                    INSERT INTO dashboard_state (key, value)
+                    VALUES ('cluster_projection_dirty', '1')
+                    ON CONFLICT (key) DO UPDATE SET value = '1'
+                    """
+                )
+        finally:
+            connection.close()
+
+    def _schedule_auto_cluster_refresh(self) -> None:
+        dirty, _has_run, active_count = self._cluster_projection_state()
+        if not dirty or active_count < 3 or active_count > 50_000:
+            return
+        if time.monotonic() < self.cluster_refresh_retry_after:
+            return
+        with self.cluster_refresh_thread_lock:
+            if self.cluster_refresh_thread and self.cluster_refresh_thread.is_alive():
+                return
+            self.cluster_refresh_thread = threading.Thread(
+                target=self._auto_cluster_refresh,
+                name="cluster-projection-refresh",
+                daemon=True,
+            )
+            self.cluster_refresh_thread.start()
+
+    def _auto_cluster_refresh(self) -> None:
+        while True:
+            dirty, _has_run, active_count = self._cluster_projection_state()
+            if not dirty or active_count < 3 or active_count > 50_000:
+                return
+            if time.monotonic() < self.cluster_refresh_retry_after:
+                return
+            if (
+                self.ingestion_snapshot()["status"] in {"running", "stopping"}
+                or self.export_refresh_snapshot()["status"] == "running"
+            ):
+                threading.Event().wait(3)
+                continue
+            try:
+                self.execute_clustering(
+                    {
+                        "mediaFilter": "all",
+                        "algorithm": "hdbscan",
+                        "nClusters": 14,
+                        "minClusterSize": 22,
+                        "assignOutliers": True,
+                        "dsOnly": True,
+                        "autoRefresh": True,
+                    }
+                )
+            except BlockingIOError:
+                threading.Event().wait(3)
+            except Exception:
+                self._set_cluster_projection_dirty()
+                self.cluster_refresh_retry_after = time.monotonic() + 60
+                logging.getLogger(__name__).exception(
+                    "Automatic 3D cluster projection refresh failed"
+                )
+                return
 
     def _refresh_inventory(self, export_path: Path) -> None:
         if not export_path.is_file():
@@ -377,61 +580,72 @@ class DashboardServer(ThreadingHTTPServer):
             if movie_available:
                 self._refresh_inventory(export_path)
 
-            tv_export_path = self._resolve_tv_export_path()
-            tv_source = tv_export_path.name if tv_export_path and tv_export_path.is_file() else None
+        tv_export_path = self._resolve_tv_export_path()
+        tv_source = tv_export_path.name if tv_export_path and tv_export_path.is_file() else None
 
-            movie_total = movie_enriched = 0
-            tv_total = tv_enriched = 0
-            lib_total = lib_enriched = 0
+        movie_total = movie_enriched = 0
+        tv_total = tv_enriched = 0
+        lib_total = lib_enriched = 0
 
-            if self.database_path.is_file():
-                connection = _readonly_connection(self.database_path)
-                try:
-                    if movie_available:
-                        cached = connection.execute(
-                            "SELECT value FROM dashboard_state WHERE key = 'movie_inventory_count'"
-                        ).fetchone()
-                        if cached and str(cached["value"]).isdigit():
-                            movie_total = int(cached["value"])
-                        else:
-                            movie_total = connection.execute(
-                                "SELECT COUNT(*) FROM movie_id_inventory"
-                            ).fetchone()[0]
-                        movie_enriched = connection.execute(
-                            """
-                            SELECT COUNT(*)
-                            FROM media_catalog m
-                            JOIN movie_id_inventory i ON i.tmdb_id = m.tmdb_id
-                            WHERE m.media_type = 'movie' AND COALESCE(m.adult, 0) = 0
-                            """
+        if self.database_path.is_file():
+            connection = _readonly_connection(self.database_path)
+            try:
+                if movie_available:
+                    cached = connection.execute(
+                        "SELECT value FROM dashboard_state WHERE key = 'movie_inventory_count'"
+                    ).fetchone()
+                    if cached and str(cached["value"]).isdigit():
+                        movie_total = int(cached["value"])
+                    else:
+                        movie_total = connection.execute(
+                            "SELECT COUNT(*) FROM movie_id_inventory"
                         ).fetchone()[0]
+                    movie_enriched = connection.execute(
+                        """
+                        SELECT COUNT(*)
+                        FROM media_catalog
+                        WHERE media_type = 'movie'
+                          AND tmdb_active = 1
+                          AND adult = 0
+                        """
+                    ).fetchone()[0]
 
+                cached_tv = connection.execute(
+                    "SELECT value FROM dashboard_state WHERE key = 'tv_inventory_count'"
+                ).fetchone()
+                if cached_tv and str(cached_tv["value"]).isdigit():
+                    tv_total = int(cached_tv["value"])
+                else:
                     tv_total = connection.execute(
                         "SELECT COUNT(*) FROM tv_id_inventory"
                     ).fetchone()[0]
-                    if tv_total > 0:
-                        tv_enriched = connection.execute(
-                            """
-                            SELECT COUNT(*)
-                            FROM media_catalog m
-                            JOIN tv_id_inventory i ON i.tmdb_id = m.tmdb_id
-                            WHERE m.media_type = 'tv' AND COALESCE(m.adult, 0) = 0
-                            """
-                        ).fetchone()[0]
-                    if tv_source is None:
-                        tv_snap = connection.execute(
-                            "SELECT filename FROM export_snapshots WHERE export_kind = ?",
-                            (ExportKind.TV_SERIES.value,),
-                        ).fetchone()
-                        if tv_snap and tv_snap["filename"]:
-                            tv_source = str(tv_snap["filename"])
+                if tv_total > 0:
+                    tv_enriched = connection.execute(
+                        """
+                        SELECT COUNT(*)
+                        FROM media_catalog
+                        WHERE media_type = 'tv'
+                          AND tmdb_active = 1
+                          AND adult = 0
+                        """
+                    ).fetchone()[0]
+                if tv_source is None:
+                    tv_snap = connection.execute(
+                        "SELECT source_path FROM export_snapshots WHERE export_kind = ?",
+                        (ExportKind.TV_SERIES.value,),
+                    ).fetchone()
+                    if tv_snap and tv_snap["source_path"]:
+                        tv_source = Path(str(tv_snap["source_path"])).name
 
+                active_uid = self.active_backup_user_id
+                if active_uid:
                     lib_total = connection.execute(
                         """
                         SELECT COUNT(*)
                         FROM user_media_library
-                        WHERE user_id = 'local' AND media_type IN ('movie', 'tv')
-                        """
+                        WHERE user_id = ? AND media_type IN ('movie', 'tv')
+                        """,
+                        (active_uid,),
                     ).fetchone()[0]
                     if lib_total > 0:
                         lib_enriched = connection.execute(
@@ -440,11 +654,12 @@ class DashboardServer(ThreadingHTTPServer):
                             FROM user_media_library uml
                             JOIN media_catalog m
                               ON m.media_type = uml.media_type AND m.tmdb_id = uml.tmdb_id
-                            WHERE uml.user_id = 'local' AND uml.media_type IN ('movie', 'tv')
-                            """
+                            WHERE uml.user_id = ? AND uml.media_type IN ('movie', 'tv')
+                            """,
+                            (active_uid,),
                         ).fetchone()[0]
-                finally:
-                    connection.close()
+            finally:
+                connection.close()
 
         movie_remaining = max(0, movie_total - movie_enriched)
         movie_percent = round(movie_enriched * 100 / movie_total, 2) if movie_total else 0
@@ -527,8 +742,9 @@ class DashboardServer(ThreadingHTTPServer):
         retry_failed: bool = True,
         media_type: str = "movie",
         mode: str = "export",
-        user_id: str = "local",
+        user_id: str | None = None,
     ) -> bool:
+        effective_user_id = user_id or self.active_backup_user_id or "local"
         target_export_path: Path | None = None
         tv_export_path: Path | None = None
         if mode == "export":
@@ -583,7 +799,7 @@ class DashboardServer(ThreadingHTTPServer):
                 target=self._run_library_hydration,
                 args=(limit, stop_event),
                 kwargs={
-                    "user_id": user_id,
+                    "user_id": effective_user_id,
                     "requests_per_second": requests_per_second,
                 },
                 name="tmdb-library-hydration",
@@ -594,7 +810,7 @@ class DashboardServer(ThreadingHTTPServer):
                 target=self._run_retry_failed,
                 args=(limit, stop_event),
                 kwargs={
-                    "user_id": user_id,
+                    "user_id": effective_user_id,
                     "requests_per_second": requests_per_second,
                 },
                 name="tmdb-retry-failed",
@@ -749,6 +965,9 @@ class DashboardServer(ThreadingHTTPServer):
                     }
                 )
             self.ingestion_stop_event = None
+        self.invalidate_caches()
+        if status == "completed":
+            self._schedule_auto_cluster_refresh()
 
     def _run_retry_failed(
         self,
@@ -840,6 +1059,9 @@ class DashboardServer(ThreadingHTTPServer):
                 }
             )
             self.ingestion_stop_event = None
+        self.invalidate_caches()
+        if status == "completed":
+            self._schedule_auto_cluster_refresh()
 
     def _run_ingestion(
         self,
@@ -1028,6 +1250,9 @@ class DashboardServer(ThreadingHTTPServer):
                 }
             )
             self.ingestion_stop_event = None
+        self.invalidate_caches()
+        if status == "completed":
+            self._schedule_auto_cluster_refresh()
 
     def start_export_refresh(self, export_kind: str = ExportKind.MOVIE.value) -> bool:
         total_count = 7 if export_kind == "all_entities" else 1
@@ -1088,7 +1313,12 @@ class DashboardServer(ThreadingHTTPServer):
             ).fetchone()
             if not row:
                 return False, 0
-            table_rows = conn.execute(f"SELECT COUNT(*) FROM {target_table}").fetchone()[0]
+            row_counts = _read_row_counts(conn)
+            table_rows = (
+                row_counts[target_table]
+                if target_table in row_counts
+                else conn.execute(f"SELECT COUNT(*) FROM {target_table}").fetchone()[0]
+            )
             if (
                 table_rows > 0
                 and row["snapshot_date"] == snap_date_iso
@@ -1307,6 +1537,9 @@ class DashboardServer(ThreadingHTTPServer):
                     "finishedAt": datetime.now(timezone.utc).isoformat(),
                 }
             )
+        self.invalidate_caches(include_comparison=True)
+        if status == "completed":
+            self._schedule_auto_cluster_refresh()
 
     def _run_export_refresh(self) -> None:
         run_ctx = self.run_logger.start_run(
@@ -1351,8 +1584,16 @@ class DashboardServer(ThreadingHTTPServer):
                     "finishedAt": datetime.now(timezone.utc).isoformat(),
                 }
             )
+        self.invalidate_caches(include_comparison=True)
+        if status == "completed":
+            self._schedule_auto_cluster_refresh()
 
     def snapshot_comparison(self) -> dict[str, Any] | None:
+        cache_key = str(self.export_path)
+        with self._cache_lock:
+            if self._comparison_cache_key == cache_key and self._comparison_cache is not None:
+                return dict(self._comparison_cache)
+
         with self.snapshot_lock:
             if self.export_path.is_file():
                 with self.inventory_lock:
@@ -1371,6 +1612,9 @@ class DashboardServer(ThreadingHTTPServer):
                 if row:
                     saved = json.loads(row["value"])
                     if saved.get("currentDate") == self._export_date(self.export_path):
+                        with self._cache_lock:
+                            self._comparison_cache_key = cache_key
+                            self._comparison_cache = dict(saved)
                         return saved
 
             current_date = self._export_date(self.export_path)
@@ -1403,6 +1647,9 @@ class DashboardServer(ThreadingHTTPServer):
                     )
                 finally:
                     store.close()
+            with self._cache_lock:
+                self._comparison_cache_key = cache_key
+                self._comparison_cache = dict(comparison)
             return comparison
 
     def record_user_interaction(
@@ -1410,14 +1657,15 @@ class DashboardServer(ThreadingHTTPServer):
         tmdb_id: int,
         signal_type: SignalType,
         media_type: MediaType = MediaType.MOVIE,
-        user_id: str = "local",
+        user_id: str | None = None,
         rating: float | None = None,
     ) -> dict[str, Any]:
+        eff_uid = user_id or self.active_backup_user_id or "local"
         event = InteractionEvent(
             key=MediaKey(media_type, tmdb_id),
             signal_type=signal_type,
             occurred_at=datetime.now(timezone.utc),
-            user_id=user_id,
+            user_id=eff_uid,
             rating=rating,
             acquisition_source="dashboard",
         )
@@ -1427,6 +1675,7 @@ class DashboardServer(ThreadingHTTPServer):
                 signals = store.record_interaction(event)
             finally:
                 store.close()
+        self.invalidate_caches()
         return {
             "eventId": str(event.event_id),
             "tmdbId": tmdb_id,
@@ -1439,11 +1688,12 @@ class DashboardServer(ThreadingHTTPServer):
         payload: dict[str, Any],
         user_id: str | None = None,
         display_name: str | None = None,
+        filename: str | None = None,
     ) -> dict[str, Any]:
         run_ctx = self.run_logger.start_run(
             "cinescope_import",
             f"CineScope Backup Import ({user_id or 'local'})",
-            params={"userId": user_id or "local", "displayName": display_name},
+            params={"userId": user_id or "local", "displayName": display_name, "filename": filename},
         )
         try:
             parsed = parse_cinescope_backup(
@@ -1462,6 +1712,9 @@ class DashboardServer(ThreadingHTTPServer):
                     result = store.import_cinescope_backup(parsed)
                 finally:
                     store.close()
+            self.active_backup_user_id = parsed.user_id
+            self.active_backup_filename = filename or "cinescope-backup.json"
+            self.invalidate_caches()
             run_ctx.finish(
                 "completed",
                 metrics={
@@ -1473,15 +1726,25 @@ class DashboardServer(ThreadingHTTPServer):
                     "missingHydration": result["hydration"]["totalMissing"],
                 },
             )
-            return {**result, "runId": run_ctx.run_id}
+            return {
+                **result,
+                "runId": run_ctx.run_id,
+                "filename": self.active_backup_filename,
+            }
         except Exception as err:
             run_ctx.error("Failed to import CineScope backup", exc=err)
             run_ctx.finish("failed", error_message=str(err))
             raise
 
+    def clear_active_backup(self) -> None:
+        self.active_backup_user_id = None
+        self.active_backup_filename = None
+        self.invalidate_caches()
+
     def execute_clustering(self, options: dict[str, Any]) -> dict[str, Any]:
         if not self.clustering_lock.acquire(blocking=False):
             raise BlockingIOError("A clustering computation is already in progress")
+        succeeded = False
         try:
             media_filter = str(options.get("mediaFilter", "all"))
             algorithm = str(options.get("algorithm", "hdbscan"))
@@ -1489,9 +1752,12 @@ class DashboardServer(ThreadingHTTPServer):
             min_cluster_size = int(options.get("minClusterSize", 18))
             assign_outliers = bool(options.get("assignOutliers", True))
             ds_only = bool(options.get("dsOnly", True))
+            max_items = int(options.get("maxItems", 100_000))
+            auto_refresh = bool(options.get("autoRefresh", False))
             run_ctx = self.run_logger.start_run(
                 "clustering",
-                f"UMAP + {algorithm.upper()} Clustering ({media_filter})",
+                f"{'Automatic ' if auto_refresh else ''}"
+                f"3D Projection + {algorithm.upper()} Clustering ({media_filter})",
                 params={
                     "mediaFilter": media_filter,
                     "algorithm": algorithm,
@@ -1499,11 +1765,10 @@ class DashboardServer(ThreadingHTTPServer):
                     "minClusterSize": min_cluster_size,
                     "assignOutliers": assign_outliers,
                     "dsOnly": ds_only,
+                    "maxItems": max_items,
                 },
             )
             try:
-                # Compute embeddings + UMAP + HDBSCAN without holding db_write_lock so active
-                # TMDB enrichment or library hydration continues writing without contention!
                 store = CatalogStore(self.database_path, write_lock=self.db_write_lock)
                 try:
                     summary = run_catalog_clustering(
@@ -1514,6 +1779,8 @@ class DashboardServer(ThreadingHTTPServer):
                         min_cluster_size=min_cluster_size,
                         assign_outliers=assign_outliers,
                         ds_only=ds_only,
+                        max_items=max_items,
+                        include_user_id=self.active_backup_user_id,
                         write_lock=self.db_write_lock,
                     )
                 finally:
@@ -1533,36 +1800,50 @@ class DashboardServer(ThreadingHTTPServer):
                         "silhouetteScore": summary.get("silhouetteScore"),
                     },
                 )
+                self.invalidate_caches()
+                succeeded = True
                 return {**summary, "pipelineRunId": run_ctx.run_id}
             except Exception as err:
+                self._set_cluster_projection_dirty()
                 run_ctx.error("Catalog clustering failed", exc=err)
                 run_ctx.finish("failed", error_message=str(err))
                 raise
         finally:
             self.clustering_lock.release()
+            if succeeded:
+                self._schedule_auto_cluster_refresh()
 
     def heal_catalog_integrity(self) -> dict[str, Any]:
         ingestion_active = self.ingestion_snapshot()["status"] in {"running", "stopping"}
         run_ctx = self.run_logger.start_run(
             "diagnostics",
             "Verify & Heal SQLite Catalog Integrity",
-            params={"resetFetching": not ingestion_active},
+            params={"resetFetching": not ingestion_active, "recountTables": True, "deepCheck": True},
         )
         try:
             store = CatalogStore(self.database_path, write_lock=self.db_write_lock)
             try:
                 healed = store.reconcile_catalog_integrity(
-                    reset_fetching=not ingestion_active
+                    reset_fetching=not ingestion_active,
+                    recount_tables=True,
                 )
                 diagnostics = inspect_catalog_integrity(
-                    store.connection, ingestion_running=ingestion_active
+                    store.connection,
+                    user_id=self.active_backup_user_id or "local",
+                    ingestion_running=ingestion_active,
+                    deep_check=True,
                 )
             finally:
                 store.close()
+            self.invalidate_caches()
             run_ctx.info(f"Reconciled catalog integrity: healed={healed}, diagnostics={diagnostics}")
             run_ctx.finish(
                 "completed" if diagnostics["healthy"] else "warning",
-                metrics={**healed, "healthy": diagnostics["healthy"], "failedRetryable": diagnostics["failedRetryable"]},
+                metrics={
+                    **healed,
+                    "healthy": diagnostics["healthy"],
+                    "failedRetryable": diagnostics["failedRetryable"],
+                },
             )
             return {
                 "healed": healed,
@@ -1595,8 +1876,8 @@ class DashboardServer(ThreadingHTTPServer):
     def export_refresh_snapshot(self) -> dict[str, Any]:
         with self.ingestion_lock:
             return dict(self.export_refresh)
-
-
+        
+        
 class DashboardHandler(BaseHTTPRequestHandler):
     server: DashboardServer
 
@@ -1617,7 +1898,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             asset_path, content_type = BRAND_ASSETS[request.path]
             self._send_asset(asset_path, content_type)
         elif request.path == "/api/overview":
-            self._serve_overview()
+            self._serve_overview(query)
         elif request.path == "/api/movies":
             self._serve_movies(query)
         elif request.path == "/api/genres":
@@ -1642,6 +1923,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._serve_interactions(query)
         elif request.path == "/api/cinescope/profile":
             self._serve_cinescope_profile(query)
+        elif request.path == "/api/clusters/status":
+            self._serve_cluster_status()
         elif request.path == "/api/clusters":
             self._serve_clusters(query)
         elif request.path == "/api/recommendations/personal":
@@ -1687,6 +1970,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if request_path == "/api/cinescope/import":
             self._handle_post_cinescope_import()
             return
+        if request_path == "/api/cinescope/clear":
+            self.server.clear_active_backup()
+            self._send_json(200, {"cleared": True, "requiresBackup": True})
+            return
         if request_path == "/api/clusters/run":
             self._handle_post_cluster_run()
             return
@@ -1708,6 +1995,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if mode not in {"export", "hydrate_library", "retry_failed"}:
             self._send_json(
                 400, {"error": "mode must be 'export', 'hydrate_library', or 'retry_failed'"}
+            )
+            return
+
+        if mode == "hydrate_library" and not self.server.active_backup_user_id:
+            self._send_json(
+                400,
+                {"error": "Upload a CineScope backup JSON before hydrating the user library."},
             )
             return
 
@@ -1859,9 +2153,17 @@ class DashboardHandler(BaseHTTPRequestHandler):
         display_name = (
             str(payload.get("displayName")).strip() if payload.get("displayName") else None
         )
+        filename = (
+            str(payload.get("filename")).strip()[:180]
+            if payload.get("filename")
+            else None
+        )
         try:
             result = self.server.import_cinescope_json(
-                backup_doc, user_id=user_id, display_name=display_name
+                backup_doc,
+                user_id=user_id,
+                display_name=display_name,
+                filename=filename,
             )
         except (ValueError, sqlite3.Error, OSError) as error:
             self._send_json(400, {"error": f"Unable to import CineScope backup: {error}"})
@@ -1894,7 +2196,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self._send_json(200, result)
 
     def _serve_diagnostics(self, query: dict[str, list[str]]) -> None:
-        user_id = query.get("userId", ["local"])[0].strip() or "local"
+        default_uid = self.server.active_backup_user_id or "__none__"
+        user_id = query.get("userId", [default_uid])[0].strip() or default_uid
         connection = self._connect()
         if connection is None:
             return
@@ -1904,7 +2207,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 "stopping",
             }
             diagnostics = inspect_catalog_integrity(
-                connection, user_id=user_id, ingestion_running=ingestion_running
+                connection,
+                user_id=user_id,
+                ingestion_running=ingestion_running,
+                deep_check=False,
             )
         except sqlite3.Error as error:
             self._send_json(500, {"error": f"Unable to inspect diagnostics: {error}"})
@@ -1949,7 +2255,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self._send_json(201, result)
 
     def _serve_interactions(self, query: dict[str, list[str]]) -> None:
-        user_id = query.get("userId", ["local"])[0].strip() or "local"
+        default_uid = self.server.active_backup_user_id or "local"
+        user_id = query.get("userId", [default_uid])[0].strip() or default_uid
         connection = self._connect()
         if connection is None:
             return
@@ -1998,28 +2305,21 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 row["export_kind"]: _serialize_row(row)
                 for row in connection.execute("SELECT * FROM export_snapshots")
             }
+            row_counts = _read_row_counts(connection)
+
+            def fast_count(table_name: str) -> int:
+                if table_name in row_counts:
+                    return row_counts[table_name]
+                return connection.execute(f"SELECT COUNT(*) FROM {table_name}").fetchone()[0]
+
             table_counts = {
-                ExportKind.MOVIE.value: connection.execute(
-                    "SELECT COUNT(*) FROM movie_id_inventory"
-                ).fetchone()[0],
-                ExportKind.TV_SERIES.value: connection.execute(
-                    "SELECT COUNT(*) FROM tv_id_inventory"
-                ).fetchone()[0],
-                ExportKind.PERSON.value: connection.execute(
-                    "SELECT COUNT(*) FROM people"
-                ).fetchone()[0],
-                ExportKind.COLLECTION.value: connection.execute(
-                    "SELECT COUNT(*) FROM collections"
-                ).fetchone()[0],
-                ExportKind.TV_NETWORK.value: connection.execute(
-                    "SELECT COUNT(*) FROM tv_networks"
-                ).fetchone()[0],
-                ExportKind.KEYWORD.value: connection.execute(
-                    "SELECT COUNT(*) FROM keywords"
-                ).fetchone()[0],
-                ExportKind.PRODUCTION_COMPANY.value: connection.execute(
-                    "SELECT COUNT(*) FROM production_companies"
-                ).fetchone()[0],
+                ExportKind.MOVIE.value: fast_count("movie_id_inventory"),
+                ExportKind.TV_SERIES.value: fast_count("tv_id_inventory"),
+                ExportKind.PERSON.value: fast_count("people"),
+                ExportKind.COLLECTION.value: fast_count("collections"),
+                ExportKind.TV_NETWORK.value: fast_count("tv_networks"),
+                ExportKind.KEYWORD.value: fast_count("keywords"),
+                ExportKind.PRODUCTION_COMPANY.value: fast_count("production_companies"),
             }
         except sqlite3.Error as error:
             self._send_json(500, {"error": f"Unable to inspect exports: {error}"})
@@ -2110,13 +2410,27 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self._send_json(200, detail)
 
     def _serve_cinescope_profile(self, query: dict[str, list[str]]) -> None:
-        user_id = query.get("userId", ["local"])[0].strip() or "local"
+        active_uid = self.server.active_backup_user_id
+        if not active_uid:
+            self._send_json(
+                200,
+                {
+                    "requiresBackup": True,
+                    "hasImportedBackup": False,
+                    "filename": None,
+                    "counts": {},
+                    "tasteIslands": [],
+                },
+            )
+            return
         connection = self._connect()
         if connection is None:
             return
         try:
-            profile = build_user_taste_profile(connection, user_id=user_id)
+            profile = build_user_taste_profile(connection, user_id=active_uid)
             profile.pop("_internal", None)
+            profile["requiresBackup"] = False
+            profile["filename"] = self.server.active_backup_filename
         except sqlite3.Error as error:
             self._send_json(500, {"error": f"Unable to build user taste profile: {error}"})
             return
@@ -2141,18 +2455,67 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
         try:
             snapshot = get_cluster_map_snapshot(
-                connection, media_filter=media_filter, cluster_id=cluster_id
+                connection,
+                media_filter=media_filter,
+                cluster_id=cluster_id,
+                user_id=self.server.active_backup_user_id,
             )
+            snapshot["projectionRunning"] = self.server.clustering_lock.locked()
         except sqlite3.Error as error:
             self._send_json(500, {"error": f"Unable to load clusters: {error}"})
             return
         finally:
             connection.close()
+        if snapshot.get("projectionDirty"):
+            self.server._schedule_auto_cluster_refresh()
         self._send_json(200, snapshot)
 
+    def _serve_cluster_status(self) -> None:
+        connection = self._connect()
+        if connection is None:
+            return
+        try:
+            run_row = connection.execute(
+                "SELECT run_id, item_count FROM cluster_runs ORDER BY created_at DESC LIMIT 1"
+            ).fetchone()
+            dirty_row = connection.execute(
+                "SELECT value FROM dashboard_state WHERE key = 'cluster_projection_dirty'"
+            ).fetchone()
+        except sqlite3.Error as error:
+            self._send_json(500, {"error": f"Unable to read cluster status: {error}"})
+            return
+        finally:
+            connection.close()
+        dirty = bool(dirty_row and dirty_row[0] == "1")
+        if dirty:
+            self.server._schedule_auto_cluster_refresh()
+        self._send_json(
+            200,
+            {
+                "available": run_row is not None,
+                "runId": run_row[0] if run_row else None,
+                "itemCount": run_row[1] if run_row else 0,
+                "projectionDirty": dirty,
+                "projectionRunning": self.server.clustering_lock.locked(),
+            },
+        )
+
     def _serve_personal_recommendations(self, query: dict[str, list[str]]) -> None:
-        user_id = query.get("userId", ["local"])[0].strip() or "local"
         mode = query.get("mode", ["discover"])[0].strip()
+        active_uid = self.server.active_backup_user_id
+        if not active_uid:
+            self._send_json(
+                200,
+                {
+                    "requiresBackup": True,
+                    "mode": mode,
+                    "profile": None,
+                    "results": [],
+                    "lanes": [],
+                },
+            )
+            return
+
         media_filter = query.get("mediaType", ["all"])[0].strip()
         try:
             limit = min(40, max(1, int(query.get("limit", ["16"])[0])))
@@ -2171,11 +2534,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
         try:
             payload = recommend_for_user(
                 connection,
-                user_id=user_id,
+                user_id=active_uid,
                 mode=mode,
                 media_filter=media_filter,
                 limit=limit,
             )
+            payload["requiresBackup"] = False
         except (sqlite3.Error, ValueError) as error:
             self._send_json(500, {"error": f"Unable to compute recommendations: {error}"})
             return
@@ -2278,38 +2642,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send_json(503, {"error": str(error)})
             return None
 
-    def _serve_overview(self) -> None:
-        connection = self._connect()
-        if connection is None:
-            return
+    def _serve_overview(self, query: dict[str, list[str]] | None = None) -> None:
+        force = bool(query and query.get("force", ["0"])[0] in {"1", "true"})
         try:
-            summary = _catalog_summary(connection)
-            statuses = {
-                row["status"]: row["count"]
-                for row in connection.execute(
-                    "SELECT status, COUNT(*) AS count FROM ingestion_state GROUP BY status"
-                )
-            }
-        except sqlite3.Error as error:
+            payload = self.server.cached_overview_payload(force=force)
+        except (OSError, ValueError, sqlite3.Error) as error:
             self._send_json(500, {"error": f"Unable to read catalog summary: {error}"})
             return
-        finally:
-            connection.close()
-        try:
-            progress = self.server.progress_snapshot()
-        except (OSError, ValueError, sqlite3.Error) as error:
-            self._send_json(500, {"error": f"Unable to calculate ingestion progress: {error}"})
-            return
-        self._send_json(
-            200,
-            {
-                "database": self.server.database_path.name,
-                "catalog": summary,
-                "progress": progress,
-                "ingestionStatuses": statuses,
-                "ingestion": self.server.ingestion_snapshot(),
-            },
-        )
+        self._send_json(200, payload)
 
     def _serve_movies(self, query: dict[str, list[str]]) -> None:
         try:
@@ -2333,7 +2673,6 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": "Invalid sort selection"})
             return
 
-        # Default to 'movie' when mediaType is omitted for strict backwards compatibility
         media_type_filter = query.get("mediaType", ["movie"])[0].strip().lower()
         if media_type_filter not in {"movie", "tv", "all"}:
             self._send_json(400, {"error": "mediaType must be 'movie', 'tv', or 'all'"})
@@ -2356,7 +2695,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         search_pattern = "%" + (
             search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         ) + "%"
-        conditions: list[str] = ["COALESCE(m.adult, 0) = 0"]
+        conditions: list[str] = ["m.adult = 0"]
         params: list[Any] = []
         if media_type_filter in {"movie", "tv"}:
             conditions.append("m.media_type = ?")
@@ -2365,10 +2704,22 @@ class DashboardHandler(BaseHTTPRequestHandler):
             conditions.append("m.media_type IN ('movie', 'tv')")
 
         if search:
-            conditions.append(
-                "(m.title LIKE ? ESCAPE '\\' OR m.original_title LIKE ? ESCAPE '\\')"
-            )
-            params.extend((search_pattern, search_pattern))
+            fts_query = _build_fts5_query(search)
+            if fts_query:
+                conditions.append(
+                    """
+                    m.rowid IN (
+                        SELECT rowid FROM media_catalog_fts
+                        WHERE media_catalog_fts MATCH ?
+                    )
+                    """
+                )
+                params.append(fts_query)
+            else:
+                conditions.append(
+                    "(m.title LIKE ? ESCAPE '\\' OR m.original_title LIKE ? ESCAPE '\\')"
+                )
+                params.extend((search_pattern, search_pattern))
         if genre_id is not None:
             conditions.append(
                 """
@@ -2401,13 +2752,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if hide_video:
             conditions.append("COALESCE(m.video, 0) = 0")
 
+        active_uid = self.server.active_backup_user_id or "local"
         connection = self._connect()
         if connection is None:
             return
         try:
             if signal_filter:
                 matched_keys = _matching_signal_keys(
-                    connection, signal_filter, media_type_filter
+                    connection, signal_filter, media_type_filter, user_id=active_uid
                 )
                 if not matched_keys:
                     self._send_json(
@@ -2427,9 +2779,32 @@ class DashboardHandler(BaseHTTPRequestHandler):
             order_by = "DESC" if direction == "desc" else "ASC"
             offset = (page - 1) * page_size
 
-            total = connection.execute(
-                f"SELECT COUNT(*) FROM media_catalog m WHERE {where}", params
-            ).fetchone()[0]
+            # Use O(1) total when browsing unfiltered All Titles at 2M+ scale
+            unfiltered_all = (
+                media_type_filter == "all"
+                and not search
+                and genre_id is None
+                and cluster_id is None
+                and min_votes <= 0
+                and not ds_only
+                and not hide_video
+                and not signal_filter
+            )
+            row_counts = _read_row_counts(connection) if unfiltered_all else {}
+            if unfiltered_all and "media_catalog" in row_counts:
+                total = row_counts["media_catalog"]
+            else:
+                total = connection.execute(
+                    f"SELECT COUNT(*) FROM media_catalog m WHERE {where}", params
+                ).fetchone()[0]
+
+            # Avoid NULLS LAST on non-null indexed columns so SQLite uses B-tree indexes directly
+            order_expr = (
+                f"m.{sort_column} {order_by}"
+                if sort in {"title", "popularity"}
+                else f"m.{sort_column} {order_by} NULLS LAST"
+            )
+
             rows = connection.execute(
                 f"""
                 SELECT
@@ -2456,7 +2831,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 LEFT JOIN media_clusters mc_cl
                   ON mc_cl.media_type = m.media_type AND mc_cl.tmdb_id = m.tmdb_id
                 WHERE {where}
-                ORDER BY m.{sort_column} {order_by} NULLS LAST, m.tmdb_id
+                ORDER BY {order_expr}, m.tmdb_id
                 LIMIT ? OFFSET ?
                 """,
                 (*params, page_size, offset),
@@ -2466,6 +2841,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             signals_map = _batch_user_signals_multi(
                 connection,
                 [(item["media_type"], item["tmdb_id"]) for item in serialized],
+                user_id=active_uid,
             )
             for item in serialized:
                 item["user_signals"] = signals_map.get(
@@ -2507,7 +2883,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     JOIN media_genres mg ON mg.genre_id = g.id
                     JOIN media_catalog mc
                       ON mc.media_type = mg.media_type AND mc.tmdb_id = mg.tmdb_id
-                    WHERE mg.media_type = ? AND COALESCE(mc.adult, 0) = 0
+                    WHERE mg.media_type = ? AND mc.adult = 0
                     GROUP BY g.id, g.name
                     ORDER BY g.name
                     """,
@@ -2521,7 +2897,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     JOIN media_genres mg ON mg.genre_id = g.id
                     JOIN media_catalog mc
                       ON mc.media_type = mg.media_type AND mc.tmdb_id = mg.tmdb_id
-                    WHERE COALESCE(mc.adult, 0) = 0
+                    WHERE mc.adult = 0
                     GROUP BY g.id, g.name
                     ORDER BY g.name
                     """
@@ -2544,10 +2920,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     "SELECT name FROM sqlite_master WHERE type = 'table'"
                 )
             }
+            row_counts = _read_row_counts(connection)
             results = [
                 {
                     "name": name,
-                    "rows": connection.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0],
+                    "rows": (
+                        row_counts[name]
+                        if name in row_counts
+                        else connection.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0]
+                    ),
                 }
                 for name in TABLES
                 if name in existing
@@ -2602,6 +2983,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self._send_json(500, {"error": f"Unable to prepare change view: {error}"})
                 return
 
+        active_uid = self.server.active_backup_user_id or "__none__"
         search = query.get("q", [""])[0].strip()[:100]
         search_pattern = "%" + (
             search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
@@ -2638,7 +3020,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             from_clause = """
                 ingestion_state st
                 LEFT JOIN user_media_library uml
-                  ON uml.user_id = 'local'
+                  ON uml.user_id = ?
                  AND uml.media_type = st.media_type
                  AND uml.tmdb_id = st.tmdb_id
                 LEFT JOIN movie_id_inventory m_inv
@@ -2650,7 +3032,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 "st.status = 'failed'",
                 "COALESCE(m_inv.adult, tv_inv.adult, uml.is_adult, 0) = 0",
             ]
-            params = []
+            params = [active_uid]
             search_fields = (
                 "(CAST(st.tmdb_id AS TEXT) LIKE ? ESCAPE '\\' "
                 "OR COALESCE(uml.stub_title, m_inv.original_title, tv_inv.original_name, '') LIKE ? ESCAPE '\\')"
@@ -2675,11 +3057,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
                   ON st.media_type = uml.media_type AND st.tmdb_id = uml.tmdb_id
             """
             conditions = [
-                "uml.user_id = 'local'",
+                "uml.user_id = ?",
                 "COALESCE(uml.is_adult, 0) = 0",
                 "mc.tmdb_id IS NULL",
             ]
-            params = []
+            params = [active_uid]
             search_fields = "(CAST(uml.tmdb_id AS TEXT) LIKE ? ESCAPE '\\' OR uml.stub_title LIKE ? ESCAPE '\\')"
         elif kind == "not_enriched":
             select = """
@@ -2710,7 +3092,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             conditions = [
                 "catalog.media_type = 'movie'",
                 "inventory.tmdb_id IS NULL",
-                "COALESCE(catalog.adult, 0) = 0",
+                "catalog.adult = 0",
             ]
             params = []
             search_fields = "(CAST(catalog.tmdb_id AS TEXT) LIKE ? ESCAPE '\\' OR catalog.title LIKE ? ESCAPE '\\')"
@@ -2985,8 +3367,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     (media_type, tmdb_id),
                 )
             ]
+            active_uid = self.server.active_backup_user_id or "local"
             result["user_signals"] = _batch_user_signals_multi(
-                connection, [(media_type, tmdb_id)]
+                connection, [(media_type, tmdb_id)], user_id=active_uid
             ).get(
                 (media_type, tmdb_id),
                 {
@@ -3006,6 +3389,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def _serve_ingestion(self) -> None:
         state = self.server.ingestion_snapshot()
+        active_uid = self.server.active_backup_user_id or "local"
         connection = self._connect()
         if connection is None:
             return
@@ -3022,17 +3406,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 LEFT JOIN tv_id_inventory tv_inv
                   ON i.media_type = 'tv' AND tv_inv.tmdb_id = i.tmdb_id
                 LEFT JOIN user_media_library uml
-                  ON uml.user_id = 'local' AND uml.media_type = i.media_type AND uml.tmdb_id = i.tmdb_id
+                  ON uml.user_id = ? AND uml.media_type = i.media_type AND uml.tmdb_id = i.tmdb_id
                 ORDER BY i.updated_at DESC
                 LIMIT 1
-                """
+                """,
+                (active_uid,),
             ).fetchone()
-            status_counts = {
-                row["status"]: row["count"]
-                for row in connection.execute(
-                    "SELECT status, COUNT(*) AS count FROM ingestion_state GROUP BY status"
-                )
-            }
+            status_counts = self.server.cached_ingestion_status_counts(
+                connection,
+                active=state.get("status") in {"running", "stopping"},
+            )
             recent_errors = [
                 _serialize_row(row)
                 for row in connection.execute(
@@ -3074,9 +3457,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def _send_json(self, status: int, payload: Any) -> None:
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        compressed = False
+        if len(body) >= 128 * 1024 and "gzip" in self.headers.get("Accept-Encoding", ""):
+            body = gzip.compress(body, compresslevel=1)
+            compressed = True
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Vary", "Accept-Encoding")
+        if compressed:
+            self.send_header("Content-Encoding", "gzip")
         self._send_security_headers()
         self.end_headers()
         self.wfile.write(body)
@@ -3139,4 +3529,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main())        
