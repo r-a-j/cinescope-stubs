@@ -130,6 +130,7 @@ def _extract_movie_fields(payload: dict[str, Any]) -> dict[str, Any]:
             status=status,
             overview=overview,
             vote_count=vote_count,
+            media_type="movie",
         )
     )
 
@@ -253,6 +254,8 @@ def _extract_tv_fields(payload: dict[str, Any]) -> dict[str, Any]:
             overview=overview,
             vote_count=vote_count,
             tv_type=tv_type,
+            media_type="tv",
+            number_of_episodes=num_episodes,
         )
     )
 
@@ -986,6 +989,24 @@ class CatalogStore:
             self._recount_all_tables_in_tx()
             self._set_dashboard_state("row_counts_v1", "1")
 
+        if self.get_dashboard_state("ds_eligibility_v2") != "1":
+            self.connection.execute(
+                """
+                UPDATE media_catalog
+                SET ds_eligible = 0
+                WHERE ds_eligible = 1
+                  AND (
+                      (media_type = 'movie' AND status IS NOT NULL AND status <> 'Released')
+                      OR (media_type = 'tv' AND (
+                          (status IS NOT NULL AND status NOT IN ('Ended', 'Returning Series', 'Canceled'))
+                          OR tv_type IN ('Talk Show', 'News', 'Reality', 'Video')
+                          OR (number_of_episodes IS NOT NULL AND number_of_episodes <= 0)
+                      ))
+                  )
+                """
+            )
+            self._set_dashboard_state("ds_eligibility_v2", "1")
+
     def _recount_all_tables_in_tx(self) -> None:
         table_names = [
             row[0]
@@ -1271,6 +1292,7 @@ class CatalogStore:
                             adult = COALESCE(?, adult),
                             video = ?,
                             ds_eligible = ?,
+                            status = COALESCE(?, status),
                             homepage = COALESCE(?, homepage),
                             wikidata_id = COALESCE(?, wikidata_id)
                         WHERE media_type = ? AND tmdb_id = ?
@@ -1283,6 +1305,7 @@ class CatalogStore:
                             fields["adult"],
                             fields["video"],
                             fields["ds_eligible"],
+                            fields["status"],
                             fields["homepage"],
                             fields["wikidata_id"],
                             media_type,

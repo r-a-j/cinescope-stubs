@@ -625,16 +625,16 @@ class ClusteringAndRecommenderTests(unittest.TestCase):
         self.assertGreaterEqual(cluster_res["clusterCount"], 2)
         snap = get_cluster_map_snapshot(self.store.connection)
         self.assertTrue(snap["available"])
-        self.assertGreaterEqual(len(snap["points"]), 8)
+        self.assertGreaterEqual(snap["columns"]["count"], 8)
         expected_count = self.store.connection.execute(
             """
             SELECT COUNT(*) FROM media_catalog
             WHERE tmdb_active = 1 AND COALESCE(adult, 0) = 0
             """
         ).fetchone()[0]
-        self.assertEqual(len(snap["points"]), expected_count)
-        self.assertTrue(all("z" in point for point in snap["points"]))
-        self.assertNotIn(999991, {point["tmdbId"] for point in snap["points"]})
+        self.assertEqual(snap["columns"]["count"], expected_count)
+        self.assertEqual(len(snap["columns"]["z"]), expected_count)
+        self.assertNotIn(999991, set(snap["columns"]["tmdbId"]))
         projection_dirty = self.store.connection.execute(
             "SELECT value FROM dashboard_state WHERE key = 'cluster_projection_dirty'"
         ).fetchone()[0]
@@ -678,6 +678,29 @@ class ClusteringAndRecommenderTests(unittest.TestCase):
         )
         self.assertGreater(len(vibe["results"]), 0)
         self.assertIn(vibe["results"][0]["tmdbId"], {27205, 157336, 577922, 329865, 95396, 70523})
+
+    def test_recommendations_exclude_high_vote_ds_ineligible_tv(self) -> None:
+        parsed = parse_cinescope_backup(sample_cinescope_backup())
+        self.store.import_cinescope_backup(parsed)
+        video_series = sample_tv_payload(918273, "High Vote TV Video")
+        video_series["type"] = "Video"
+        self.store.store_tv(video_series)
+
+        eligible = self.store.connection.execute(
+            "SELECT ds_eligible FROM media_catalog WHERE media_type = 'tv' AND tmdb_id = ?",
+            (918273,),
+        ).fetchone()[0]
+        self.assertEqual(eligible, 0)
+
+        personal = recommend_for_user(
+            self.store.connection, user_id="local", mode="discover", limit=100
+        )
+        self.assertNotIn(918273, {item["tmdbId"] for item in personal["results"]})
+
+        similar = recommend_similar_items(
+            self.store.connection, media_type="movie", tmdb_id=27205, limit=100
+        )
+        self.assertNotIn(918273, {item["tmdbId"] for item in similar["results"]})
 
     def test_failed_projection_preserves_dirty_state_for_retry(self) -> None:
         with self.store.connection:
@@ -731,9 +754,9 @@ class ClusteringAndRecommenderTests(unittest.TestCase):
                 [(run_id, 300_000 + i) for i in range(count)],
             )
 
-        snapshot = get_cluster_map_snapshot(self.store.connection)
-        self.assertEqual(len(snapshot["points"]), count)
-        self.assertTrue(all(point["z"] == 0.3 for point in snapshot["points"]))
+        snapshot = get_cluster_map_snapshot(self.store.connection, max_points=None)
+        self.assertEqual(snapshot["columns"]["count"], count)
+        self.assertTrue(all(z == 0.3 for z in snapshot["columns"]["z"]))
 
 
 class Phase2DashboardEndpointsTests(unittest.TestCase):

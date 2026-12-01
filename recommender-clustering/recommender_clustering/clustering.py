@@ -257,11 +257,7 @@ def build_catalog_feature_space(
     if media_filter in {"movie", "tv"}:
         params.append(media_filter)
 
-    order_clause = (
-        "ORDER BY m.popularity DESC, m.tmdb_id ASC"
-        if max_items is not None
-        else "ORDER BY m.media_type ASC, m.tmdb_id ASC"
-    )
+    order_clause = "ORDER BY m.popularity DESC, m.tmdb_id ASC"
     limit_clause = ""
     if max_items is not None:
         params.append(int(max_items))
@@ -755,11 +751,11 @@ def run_catalog_clustering(
     min_cluster_size: int = 18,
     assign_outliers: bool = True,
     ds_only: bool = True,
-    max_items: int = 100_000,
+    max_items: int | None = None,
     include_user_id: str | None = None,
     write_lock: threading.Lock | None = None,
 ) -> dict[str, Any]:
-    """Cluster top DS-eligible active non-adult titles and persist their 3D projection."""
+    """Cluster DS-eligible active non-adult titles and persist their 3D projection."""
     if media_filter not in {"all", "movie", "tv"}:
         raise ValueError("media_filter must be 'all', 'movie', or 'tv'")
     if algorithm not in {"hdbscan", "kmeans"}:
@@ -1061,7 +1057,7 @@ def get_cluster_map_snapshot(
     media_filter: str = "all",
     cluster_id: int | None = None,
     user_id: str | None = None,
-    max_points: int = 150_000,
+    max_points: int | None = None,
 ) -> dict[str, Any]:
     """Read persisted 3D points for the latest clustering run in compact columnar format."""
     run_row = connection.execute(
@@ -1096,7 +1092,10 @@ def get_cluster_map_snapshot(
     if cluster_id is not None:
         conditions.append("mc.cluster_id = ?")
         params.append(int(cluster_id))
-    params.append(int(max_points))
+    order_limit_clause = ""
+    if max_points is not None:
+        order_limit_clause = "ORDER BY c.popularity DESC LIMIT ?"
+        params.append(int(max_points))
 
     user_watched: set[tuple[str, int]] = set()
     user_watchlist: set[tuple[str, int]] = set()
@@ -1134,8 +1133,7 @@ def get_cluster_map_snapshot(
         JOIN media_catalog c
           ON c.media_type = mc.media_type AND c.tmdb_id = mc.tmdb_id
         WHERE {' AND '.join(conditions)}
-        ORDER BY c.popularity DESC
-        LIMIT ?
+        {order_limit_clause}
         """,
         params,
     ).fetchall()

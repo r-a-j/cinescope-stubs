@@ -1996,7 +1996,7 @@ function drawGalaxyPass(pickMode = false) {
 
   gl.bindFramebuffer(gl.FRAMEBUFFER, pickMode ? ensureGalaxyPickingTarget()?.framebuffer || null : null);
   gl.viewport(0, 0, canvas.width, canvas.height);
-  gl.clearColor(0, 0, 0, 0);
+  gl.clearColor(0, 0, 0, pickMode ? 0 : 1);
   gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
   const count = galaxyPointCount(snapshot);
   if (!count) {
@@ -2380,7 +2380,7 @@ async function triggerClusteringRun() {
   setGalaxyLoader(
     true,
     `RUNNING ${algorithm.toUpperCase()} + 3D PROJECTION`,
-    'Embedding and clustering top DS-eligible movies and TV titles in 3D…'
+    'Embedding and clustering all DS-eligible movies and TV titles in 3D…'
   );
   try {
     await requestJson('/api/clusters/run', {
@@ -2393,7 +2393,7 @@ async function triggerClusteringRun() {
         nClusters,
         assignOutliers: true,
         dsOnly: true,
-        maxItems: 100000
+        maxItems: null
       }),
       busyLabel: 'Computing 3D clusters…'
     });

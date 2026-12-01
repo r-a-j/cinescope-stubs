@@ -1752,7 +1752,8 @@ class DashboardServer(ThreadingHTTPServer):
             min_cluster_size = int(options.get("minClusterSize", 18))
             assign_outliers = bool(options.get("assignOutliers", True))
             ds_only = bool(options.get("dsOnly", True))
-            max_items = int(options.get("maxItems", 100_000))
+            raw_max_items = options.get("maxItems")
+            max_items = int(raw_max_items) if raw_max_items is not None else None
             auto_refresh = bool(options.get("autoRefresh", False))
             run_ctx = self.run_logger.start_run(
                 "clustering",

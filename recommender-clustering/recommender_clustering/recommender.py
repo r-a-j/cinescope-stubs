@@ -210,7 +210,7 @@ def recommend_similar_items(
             continue
         if cand.adult:
             continue
-        if cand.vote_count < 3 and cand.media_key not in edge_bonuses:
+        if not cand.ds_eligible:
             continue
         if (
             not include_same_collection
@@ -957,7 +957,7 @@ def recommend_for_user(
         else:
             if key in watched_keys or key in watchlist_keys:
                 continue
-            if not cand.ds_eligible and cand.vote_count < 10:
+            if not cand.ds_eligible:
                 continue
 
         best_island_idx = -1

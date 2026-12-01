@@ -142,6 +142,42 @@ class ScoringAndEligibilityTests(unittest.TestCase):
             )
         )
 
+    def test_ds_eligibility_uses_media_specific_status_and_tv_metadata(self) -> None:
+        valid = {
+            "adult": False,
+            "video": False,
+            "overview": "Valid overview.",
+            "vote_count": 10,
+        }
+        self.assertFalse(
+            evaluate_ds_eligibility(**valid, status="Canceled", media_type="movie")
+        )
+        self.assertTrue(
+            evaluate_ds_eligibility(
+                **valid,
+                status="Canceled",
+                media_type="tv",
+                tv_type="Scripted",
+                number_of_episodes=8,
+            )
+        )
+        for tv_type, episodes in (("Video", 12), ("Scripted", 0)):
+            with self.subTest(tv_type=tv_type, episodes=episodes):
+                self.assertFalse(
+                    evaluate_ds_eligibility(
+                        **valid,
+                        status="Ended",
+                        media_type="tv",
+                        tv_type=tv_type,
+                        number_of_episodes=episodes,
+                    )
+                )
+        self.assertFalse(
+            evaluate_ds_eligibility(
+                **valid, status="Released", media_type="tv", number_of_episodes=10
+            )
+        )
+
 
 class InteractionEventTests(unittest.TestCase):
     def test_distinct_signals_remain_distinct_for_the_same_title(self) -> None:

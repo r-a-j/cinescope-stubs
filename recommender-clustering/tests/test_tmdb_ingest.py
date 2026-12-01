@@ -364,11 +364,11 @@ class CatalogStoreTests(unittest.TestCase):
         self.assertEqual(
             migrated.connection.execute(
                 """
-                SELECT title, tmdb_active, inactive_since, budget, revenue, wikidata_id, ds_eligible
+                SELECT title, tmdb_active, inactive_since, budget, revenue, wikidata_id, status, ds_eligible
                 FROM media_catalog WHERE tmdb_id = 202
                 """
             ).fetchone(),
-            ("Legacy Synthetic Movie", 1, None, 2_000_000, 9_000_000, "Q202", 1),
+            ("Legacy Synthetic Movie", 1, None, 2_000_000, 9_000_000, "Q202", "Released", 1),
         )
         self.assertEqual(migrated.get_raw_payload(202)["budget"], 2_000_000)
         columns = {

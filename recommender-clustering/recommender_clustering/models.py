@@ -5,6 +5,11 @@ import math
 from uuid import UUID, uuid4
 
 
+MOVIE_ELIGIBLE_STATUSES = frozenset({"Released"})
+TV_ELIGIBLE_STATUSES = frozenset({"Ended", "Returning Series", "Canceled"})
+EXCLUDED_TV_TYPES = frozenset({"Talk Show", "News", "Reality", "Video"})
+
+
 class MediaType(str, Enum):
     MOVIE = "movie"
     TV = "tv"
@@ -61,13 +66,23 @@ def evaluate_ds_eligibility(
     vote_count: int | None,
     min_votes: int = 3,
     tv_type: str | None = None,
+    media_type: str | None = None,
+    number_of_episodes: int | None = None,
 ) -> bool:
     """Determine whether a catalog record has clean, sufficient signal for DS/clustering."""
     if bool(adult) or bool(video):
         return False
-    if status not in {"Released", "Ended", "Returning Series", "Canceled"}:
+    if media_type == MediaType.MOVIE.value:
+        if status not in MOVIE_ELIGIBLE_STATUSES:
+            return False
+    elif media_type == MediaType.TV.value:
+        if status not in TV_ELIGIBLE_STATUSES:
+            return False
+        if number_of_episodes is not None and number_of_episodes <= 0:
+            return False
+    elif status not in MOVIE_ELIGIBLE_STATUSES | TV_ELIGIBLE_STATUSES:
         return False
-    if tv_type in {"Talk Show", "News", "Reality"}:
+    if tv_type in EXCLUDED_TV_TYPES:
         return False
     if not isinstance(overview, str) or not overview.strip():
         return False
