@@ -49,6 +49,8 @@ class IngestionStopped(RuntimeError):
 
 
 def ingestion_status_for_http_error(status_code: int) -> str:
+    if status_code == 404:
+        return "not_found"
     if status_code in {401, 403, 408, 425, 429} or status_code >= 500:
         return "failed"
     if 400 <= status_code < 500:
@@ -352,7 +354,7 @@ def ingest_export(
     store = CatalogStore(database_path, write_lock=db_write_lock)
 
     def record_retry(tmdb_id: int, message: str) -> None:
-        store.record_ingestion_error("retry", message, tmdb_id)
+        store.record_ingestion_error("retry", message, tmdb_id, media_type)
 
     client = TmdbClient(
         access_token,
@@ -402,7 +404,7 @@ def ingest_export(
             )
 
         skipped_statuses = (
-            {"fetched", "not_found", "rejected"}
+            {"fetched", "rejected"}
             if retry_failed
             else {"fetched", "not_found", "rejected", "failed"}
         )
@@ -430,6 +432,10 @@ def ingest_export(
             if limit is not None and processed >= limit:
                 break
 
+            prev_status, prev_attempts, prev_error = store.get_status_detail(
+                tmdb_id, media_type=media_type
+            )
+            store.mark_status(tmdb_id, "fetching", media_type=media_type)
             processed += 1
             report_progress(tmdb_id)
             try:
@@ -441,6 +447,13 @@ def ingest_export(
                 consecutive_transport_failures = 0
             except IngestionStopped:
                 processed = max(succeeded + not_found + failed_count + rejected_count, processed - 1)
+                store.revert_unstarted_fetch(
+                    tmdb_id,
+                    prev_status,
+                    prev_attempts,
+                    prev_error,
+                    media_type=media_type,
+                )
                 break
             except TmdbApiError as error:
                 consecutive_transport_failures = 0
@@ -448,6 +461,8 @@ def ingest_export(
                 store.mark_status(tmdb_id, status, str(error), media_type=media_type)
                 if status == "rejected":
                     rejected_count += 1
+                elif status == "not_found":
+                    not_found += 1
                 else:
                     failed_count += 1
                 print(f"{media_type}:{tmdb_id}: {status} ({error})", file=sys.stderr)
@@ -554,6 +569,10 @@ def _enrich_candidate_pairs(
     for media_type, tmdb_id in candidates:
         if stop_event is not None and stop_event.is_set():
             break
+        prev_status, prev_attempts, prev_error = store.get_status_detail(
+            tmdb_id, media_type=media_type
+        )
+        store.mark_status(tmdb_id, "fetching", media_type=media_type)
         processed += 1
         if progress_callback is not None:
             progress_callback(processed, stored_movies + stored_tv, not_found, tmdb_id, media_type)
@@ -567,6 +586,13 @@ def _enrich_candidate_pairs(
             consecutive_transport_failures = 0
         except IngestionStopped:
             processed = max(0, processed - 1)
+            store.revert_unstarted_fetch(
+                tmdb_id,
+                prev_status,
+                prev_attempts,
+                prev_error,
+                media_type=media_type,
+            )
             break
         except TmdbApiError as error:
             consecutive_transport_failures = 0
@@ -574,6 +600,8 @@ def _enrich_candidate_pairs(
             store.mark_status(tmdb_id, status, str(error), media_type=media_type)
             if status == "rejected":
                 rejected += 1
+            elif status == "not_found":
+                not_found += 1
             else:
                 failed += 1
             if error.status in {401, 403}:
@@ -661,7 +689,7 @@ def hydrate_user_library(
         access_token,
         request_interval=1 / requests_per_second,
         stop_event=stop_event,
-        retry_callback=lambda tid, msg: store.record_ingestion_error("library_retry", msg, tid),
+        retry_callback=lambda tid, msg: store.record_ingestion_error("library_retry", msg, tid, media_type),
     )
 
     try:
@@ -701,7 +729,7 @@ def retry_failed_records(
         access_token,
         request_interval=1 / requests_per_second,
         stop_event=stop_event,
-        retry_callback=lambda tid, msg: store.record_ingestion_error("failed_retry", msg, tid),
+        retry_callback=lambda tid, msg: store.record_ingestion_error("failed_retry", msg, tid, media_type),
     )
     try:
         store.reset_interrupted_fetches("movie")

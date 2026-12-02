@@ -292,6 +292,7 @@ def build_catalog_feature_space(
         seen_keys = {(r[0], int(r[1])) for r in rows}
         user_params: list[Any] = [include_user_id]
         user_type_clause = ""
+        user_elig_clause = "AND m.ds_eligible = 1" if ds_only else ""
         if media_filter in {"movie", "tv"}:
             user_type_clause = "AND uml.media_type = ?"
             user_params.append(media_filter)
@@ -306,6 +307,7 @@ def build_catalog_feature_space(
               AND m.tmdb_active = 1
               AND m.adult = 0
               AND COALESCE(m.video, 0) = 0
+              {user_elig_clause}
               {user_type_clause}
             """,
             user_params,
@@ -792,6 +794,8 @@ def run_catalog_clustering(
 
     probs = np.ones(n_items, dtype=np.float32)
     raw_noise_count = 0
+    effective_algorithm = algorithm
+    eff_k = 0
 
     use_large_catalog_clustering = algorithm == "hdbscan" and n_items > 30_000
     if algorithm == "hdbscan" and n_items >= 8 and not use_large_catalog_clustering:
@@ -813,6 +817,7 @@ def run_catalog_clustering(
 
         if len(unique_clusters) < 2:
             eff_k = max(2, min(int(n_clusters), max(2, int(math.sqrt(n_items)))))
+            effective_algorithm = "kmeans_fallback"
             km = KMeans(n_clusters=eff_k, n_init=10, random_state=42)
             labels = km.fit_predict(cluster_space)
             probs = np.ones(n_items, dtype=np.float32)
@@ -833,6 +838,7 @@ def run_catalog_clustering(
             probs[outlier_mask] = np.clip(best_sim * 0.75, 0.15, 0.85).astype(np.float32)
     else:
         if use_large_catalog_clustering:
+            effective_algorithm = "minibatch_kmeans"
             eff_k = max(
                 int(n_clusters),
                 min(96, max(24, int(math.sqrt(n_items) / 3))),
@@ -840,6 +846,8 @@ def run_catalog_clustering(
         else:
             eff_k = max(2, min(int(n_clusters), n_items - 1))
         if n_items > 4000:
+            if algorithm != "hdbscan":
+                effective_algorithm = "minibatch_kmeans"
             km = MiniBatchKMeans(n_clusters=eff_k, random_state=42, batch_size=1024, n_init=5)
         else:
             km = KMeans(n_clusters=eff_k, n_init=10, random_state=42)
@@ -945,7 +953,7 @@ def run_catalog_clustering(
         "dsOnly": ds_only,
         "maxItems": max_items,
         "effectiveAlgorithm": (
-            "minibatch_kmeans" if use_large_catalog_clustering else algorithm
+            effective_algorithm
         ),
     }
 

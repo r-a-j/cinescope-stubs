@@ -317,8 +317,8 @@
               </div>
               <div class="cluster-toolbar">
                 <select id="cluster-algo-select" aria-label="Clustering algorithm">
-                  <option value="hdbscan" selected>Auto density clusters · all DS-eligible titles</option>
-                  <option value="kmeans">K-Means partitions</option>
+                  <option value="hdbscan" selected>Adaptive: HDBSCAN ≤30k / MiniBatchKMeans &gt;30k</option>
+                  <option value="kmeans">K-Means: KMeans ≤4k / MiniBatchKMeans &gt;4k</option>
                 </select>
                 <select id="cluster-media-select" aria-label="Filter displayed media">
                   <option value="all" selected>Movies + TV Series</option>
@@ -361,11 +361,14 @@
                   <div class="eyebrow">04 <span class="eyebrow-line"></span> MULTI-SCENARIO ENGINE</div>
                   <h2>Recommender Lab</h2>
                 </div>
-                <select id="rec-media-filter" aria-label="Recommendation media filter">
-                  <option value="all" selected>Movies &amp; TV</option>
-                  <option value="movie">Movies only</option>
-                  <option value="tv">TV Series only</option>
-                </select>
+                <div class="rec-heading-actions">
+                  <select id="rec-media-filter" aria-label="Recommendation media filter">
+                    <option value="all" selected>Movies &amp; TV</option>
+                    <option value="movie">Movies only</option>
+                    <option value="tv">TV Series only</option>
+                  </select>
+                  <button id="run-recommender-btn" class="primary-button compact-primary" type="button">Run recommendations <span>✦</span></button>
+                </div>
               </div>
               <div id="rec-scenario-tabs" class="change-tabs rec-tabs" role="tablist">
                 <button class="change-tab active" type="button" role="tab" data-rec-mode="discover">Personal Picks (Discover)</button>
@@ -387,6 +390,7 @@
                   <input id="include-collection-toggle" type="checkbox">
                   <span>Include same franchise/collection</span>
                 </label>
+                <button id="clear-selected-btn" class="secondary-button compact-secondary" type="button">Clear selected record</button>
               </div>
               <div id="rec-results-body" class="rec-results-body">
                 <div class="empty-inline">No personal backup JSON selected. Upload a CineScope backup above, or switch to Similar / Semantic Vibe Search.</div>
@@ -539,7 +543,10 @@
                   <div class="eyebrow">SELECTED RECORD</div>
                   <h2 id="detail-title">Pick a movie or series</h2>
                 </div>
-                <span id="detail-id" class="id-pill">—</span>
+                <div class="detail-heading-actions">
+                  <span id="detail-id" class="id-pill">—</span>
+                  <button id="clear-detail-btn" class="secondary-button compact-secondary" type="button" disabled>Clear</button>
+                </div>
               </div>
               <div id="movie-detail" class="detail-body">
                 <div class="detail-empty"><span>◉</span><p>Select any Movie, TV Series, Cluster point, or Recommendation card to inspect normalized features, crew/cast, taste signals, and raw TMDB JSON.</p></div>

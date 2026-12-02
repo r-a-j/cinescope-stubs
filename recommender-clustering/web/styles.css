@@ -532,6 +532,12 @@ select option { background: #171717; color: #ffffff; }
 /* Recommender Lab Panel */
 .recommender-panel { min-width: 0; }
 .rec-tabs { margin: 0 18px 12px; }
+.rec-heading-actions,
+.detail-heading-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
 .rec-subbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 0 18px 12px; }
 .rec-subbar[hidden] { display: none; }
 .rec-seed-note { color: #bdbdbd; font-size: 10.5px; flex: 1; }

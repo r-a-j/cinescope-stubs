@@ -11,7 +11,10 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-from recommender_clustering.catalog_store import CatalogStore
+from recommender_clustering.catalog_store import (
+    CatalogStore,
+    inspect_catalog_integrity,
+)
 from recommender_clustering.tmdb_exports import (
     compare_movie_exports,
     download_daily_export,
@@ -210,6 +213,106 @@ class CatalogStoreTests(unittest.TestCase):
             ).fetchone(),
             (2,),
         )
+
+    def test_tv_activity_tracks_the_current_tv_inventory(self) -> None:
+        tv_payload = {
+            "id": 202,
+            "name": "Inventory TV",
+            "original_name": "Inventory TV",
+            "overview": "A complete test series.",
+            "first_air_date": "2024-01-01",
+            "original_language": "en",
+            "origin_country": ["US"],
+            "popularity": 12.0,
+            "vote_average": 8.0,
+            "vote_count": 100,
+            "adult": False,
+            "status": "Ended",
+            "type": "Scripted",
+            "number_of_seasons": 1,
+            "number_of_episodes": 8,
+            "genres": [{"id": 18, "name": "Drama"}],
+            "credits": {"cast": [], "crew": []},
+        }
+        self.store.store_tv(tv_payload)
+        source = Path(self.temp_dir.name) / "tv_ids.json"
+
+        self.store.sync_export_snapshot(
+            "tv_series",
+            [{"id": 202, "original_name": "Inventory TV", "adult": False}],
+            source,
+            "2026-12-01",
+        )
+        self.assertEqual(
+            self.store.connection.execute(
+                "SELECT tmdb_active FROM media_catalog WHERE media_type = 'tv' AND tmdb_id = 202"
+            ).fetchone()[0],
+            1,
+        )
+
+        self.store.sync_export_snapshot(
+            "tv_series",
+            [{"id": 303, "original_name": "Other TV", "adult": False}],
+            source,
+            "2026-12-02",
+        )
+        self.assertEqual(
+            self.store.connection.execute(
+                "SELECT tmdb_active FROM media_catalog WHERE media_type = 'tv' AND tmdb_id = 202"
+            ).fetchone()[0],
+            0,
+        )
+
+    def test_integrity_reports_missing_inventory_ids_for_both_media_types(self) -> None:
+        self.store.sync_export_snapshot(
+            "movie",
+            [{"id": 101, "original_title": "Missing Movie", "adult": False}],
+            Path(self.temp_dir.name) / "movie_ids.json",
+            "2026-12-01",
+        )
+        self.store.sync_export_snapshot(
+            "tv_series",
+            [{"id": 202, "original_name": "Missing TV", "adult": False}],
+            Path(self.temp_dir.name) / "tv_ids.json",
+            "2026-12-01",
+        )
+        diagnostics = inspect_catalog_integrity(self.store.connection)
+
+        self.assertEqual(diagnostics["missingMovieInventoryCatalog"], 1)
+        self.assertEqual(diagnostics["missingTvInventoryCatalog"], 1)
+        self.assertFalse(diagnostics["healthy"])
+
+    def test_ingestion_error_records_media_type(self) -> None:
+        self.store.mark_status(101, "failed", "same ID failed", media_type="tv")
+        row = self.store.connection.execute(
+            "SELECT media_type, tmdb_id, phase FROM ingestion_errors LIMIT 1"
+        ).fetchone()
+        self.assertEqual(row, ("tv", 101, "failed"))
+
+    def test_inventory_completeness_is_persisted_by_media_type(self) -> None:
+        source = Path(self.temp_dir.name) / "tv_ids.json"
+        self.store.sync_export_snapshot(
+            "tv_series",
+            [{"id": 202, "original_name": "Missing TV", "adult": False}],
+            source,
+            "2026-12-01",
+        )
+        completeness = self.store.persist_inventory_completeness()
+        self.assertEqual(completeness["tv"].get("pending"), 1)
+        persisted = json.loads(self.store.get_dashboard_state("inventory_completeness_v1"))
+        self.assertEqual(persisted["tv"]["pending"], 1)
+
+        self.store.sync_export_snapshot(
+            "tv_series",
+            [{"id": 303, "original_name": "Other TV", "adult": False}],
+            source,
+            "2026-12-02",
+        )
+        change = self.store.connection.execute(
+            "SELECT change_type, tmdb_id FROM tv_id_snapshot_changes "
+            "WHERE comparison_date = '2026-12-02' ORDER BY change_type"
+        ).fetchall()
+        self.assertEqual(change, [("added", 303), ("removed", 202)])
 
     def test_inventory_preserves_export_metadata(self) -> None:
         source = Path(self.temp_dir.name) / "ids.json"
@@ -481,9 +584,42 @@ class IngestionStatusTests(unittest.TestCase):
                 self.assertEqual(ingestion_status_for_http_error(status_code), "failed")
 
     def test_non_authentication_client_errors_are_rejected(self) -> None:
-        for status_code in (400, 404, 422):
+        for status_code in (400, 422):
             with self.subTest(status_code=status_code):
                 self.assertEqual(ingestion_status_for_http_error(status_code), "rejected")
+        self.assertEqual(ingestion_status_for_http_error(404), "not_found")
+
+    def test_not_found_is_rechecked_on_a_later_full_run(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            export_path = Path(temp_dir) / "ids.json"
+            database_path = Path(temp_dir) / "catalog.sqlite3"
+            export_path.write_text('{"id":101}\n', encoding="utf-8")
+
+            with patch(
+                "recommender_clustering.tmdb_ingest.TmdbClient.fetch_movie",
+                side_effect=[None, {**movie_payload(), "id": 101}],
+            ):
+                first = ingest_export(
+                    export_path,
+                    database_path,
+                    "not-a-real-test-token",
+                    None,
+                    "en-US",
+                    requests_per_second=40,
+                    retry_failed=True,
+                )
+                second = ingest_export(
+                    export_path,
+                    database_path,
+                    "not-a-real-test-token",
+                    None,
+                    "en-US",
+                    requests_per_second=40,
+                    retry_failed=True,
+                )
+
+            self.assertEqual(first, (1, 0, 1))
+            self.assertEqual(second, (1, 1, 0))
 
     def test_stopping_during_client_wait_does_not_strand_fetching_status(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

@@ -2,7 +2,7 @@ import json
 import sqlite3
 import threading
 import zlib
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Iterator
@@ -336,6 +336,8 @@ class CatalogStore:
                     self._migrate_catalog_columns()
                     self._migrate_people_columns()
                     self._migrate_ingestion_state_media_types()
+                    self._migrate_ingestion_errors_media_types()
+                    self._migrate_tv_snapshot_changes()
                     self._migrate_interaction_events()
                     self._migrate_cluster_projection()
                     self._remove_legacy_expiry_column()
@@ -606,6 +608,7 @@ class CatalogStore:
             );
             CREATE TABLE IF NOT EXISTS ingestion_errors (
                 error_id INTEGER PRIMARY KEY,
+                media_type TEXT CHECK (media_type IS NULL OR media_type IN ('movie', 'tv')),
                 tmdb_id INTEGER CHECK (tmdb_id IS NULL OR tmdb_id > 0),
                 phase TEXT NOT NULL,
                 message TEXT NOT NULL,
@@ -639,6 +642,15 @@ class CatalogStore:
                 popularity REAL,
                 adult INTEGER,
                 video INTEGER,
+                PRIMARY KEY (comparison_date, change_type, tmdb_id)
+            );
+            CREATE TABLE IF NOT EXISTS tv_id_snapshot_changes (
+                comparison_date TEXT NOT NULL,
+                change_type TEXT NOT NULL CHECK (change_type IN ('added', 'removed')),
+                tmdb_id INTEGER NOT NULL CHECK (tmdb_id > 0),
+                original_name TEXT,
+                popularity REAL,
+                adult INTEGER,
                 PRIMARY KEY (comparison_date, change_type, tmdb_id)
             );
             CREATE TABLE IF NOT EXISTS user_profiles (
@@ -1144,6 +1156,32 @@ class CatalogStore:
             with self.connection:
                 self.connection.execute("ALTER TABLE user_favorite_people ADD COLUMN reaction TEXT")
 
+    def _migrate_tv_snapshot_changes(self) -> None:
+        self.connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS tv_id_snapshot_changes (
+                comparison_date TEXT NOT NULL,
+                change_type TEXT NOT NULL CHECK (change_type IN ('added', 'removed')),
+                tmdb_id INTEGER NOT NULL CHECK (tmdb_id > 0),
+                original_name TEXT,
+                popularity REAL,
+                adult INTEGER,
+                PRIMARY KEY (comparison_date, change_type, tmdb_id)
+            )
+            """
+        )
+
+    def _migrate_ingestion_errors_media_types(self) -> None:
+        columns = {
+            row[1]
+            for row in self.connection.execute("PRAGMA table_info(ingestion_errors)")
+        }
+        if "media_type" not in columns:
+            self.connection.execute(
+                "ALTER TABLE ingestion_errors ADD COLUMN media_type TEXT "
+                "CHECK (media_type IS NULL OR media_type IN ('movie', 'tv'))"
+            )
+
     def _migrate_ingestion_state_media_types(self) -> None:
         row = self.connection.execute(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ingestion_state'"
@@ -1352,19 +1390,33 @@ class CatalogStore:
         records: Iterable[dict[str, Any]],
         source_path: Path,
         snapshot_date: str | None = None,
+        *,
+        transactional: bool = True,
     ) -> int:
         """Bulk-load any of the 7 TMDB daily export streams into SQLite reference/inventory tables."""
         now_iso = datetime.now(timezone.utc).isoformat()
         resolved_source = str(source_path.resolve())
         count = 0
 
-        with self.connection:
+        transaction_context = self.connection if transactional else nullcontext(self.connection)
+        with transaction_context:
             if export_kind == ExportKind.MOVIE.value:
                 count = self._replace_inventory_records(records)
                 self._set_dashboard_state("active_export_path", resolved_source)
                 self._set_dashboard_state("movie_inventory_count", str(count))
                 self._set_table_count("movie_id_inventory", count)
+                self._reconcile_tmdb_activity(
+                    snapshot_date or datetime.now(timezone.utc).date().isoformat(),
+                    f"movie_inventory:{resolved_source}:{snapshot_date or ''}:{count}",
+                )
+                self.persist_inventory_completeness()
             elif export_kind == ExportKind.TV_SERIES.value:
+                old_rows = {
+                    int(row[0]): (row[1], row[2], row[3])
+                    for row in self.connection.execute(
+                        "SELECT tmdb_id, original_name, popularity, adult FROM tv_id_inventory"
+                    ).fetchall()
+                }
                 self.connection.execute("DELETE FROM tv_id_inventory")
                 insert = """
                     INSERT OR IGNORE INTO tv_id_inventory
@@ -1372,6 +1424,7 @@ class CatalogStore:
                     VALUES (?, ?, ?, ?)
                 """
                 batch_tv: list[tuple[int, str | None, float | None, int | None]] = []
+                new_rows: dict[int, tuple[str | None, float | None, int | None]] = {}
                 for rec in records:
                     tid = rec.get("id")
                     if isinstance(tid, bool) or not isinstance(tid, int) or tid <= 0:
@@ -1379,14 +1432,23 @@ class CatalogStore:
                     name = rec.get("original_name") or rec.get("name")
                     pop = rec.get("popularity")
                     adult = rec.get("adult")
+                    adult_value = int(adult) if isinstance(adult, bool) else None
+                    pop_value = (
+                        float(pop)
+                        if isinstance(pop, (int, float)) and not isinstance(pop, bool)
+                        else None
+                    )
+                    new_rows[tid] = (
+                        name if isinstance(name, str) else None,
+                        pop_value,
+                        adult_value,
+                    )
                     batch_tv.append(
                         (
                             tid,
                             name if isinstance(name, str) else None,
-                            float(pop)
-                            if isinstance(pop, (int, float)) and not isinstance(pop, bool)
-                            else None,
-                            int(adult) if isinstance(adult, bool) else None,
+                            pop_value,
+                            adult_value,
                         )
                     )
                     if len(batch_tv) == 10_000:
@@ -1399,6 +1461,48 @@ class CatalogStore:
                 ).fetchone()[0]
                 self._set_dashboard_state("tv_inventory_count", str(count))
                 self._set_table_count("tv_id_inventory", count)
+                self._reconcile_tv_activity(
+                    snapshot_date or datetime.now(timezone.utc).date().isoformat(),
+                    f"tv_inventory:{resolved_source}:{snapshot_date or ''}:{count}",
+                )
+                if snapshot_date and (old_rows or new_rows):
+                    comparison_date = snapshot_date
+                    self.connection.execute(
+                        "DELETE FROM tv_id_snapshot_changes WHERE comparison_date = ?",
+                        (comparison_date,),
+                    )
+                    added = [
+                        (
+                            comparison_date,
+                            "added",
+                            tid,
+                            new_rows[tid][0],
+                            new_rows[tid][1],
+                            new_rows[tid][2],
+                        )
+                        for tid in sorted(set(new_rows) - set(old_rows))
+                    ]
+                    removed = [
+                        (
+                            comparison_date,
+                            "removed",
+                            tid,
+                            old_rows[tid][0],
+                            old_rows[tid][1],
+                            old_rows[tid][2],
+                        )
+                        for tid in sorted(set(old_rows) - set(new_rows))
+                    ]
+                    self.connection.executemany(
+                        """
+                        INSERT INTO tv_id_snapshot_changes (
+                            comparison_date, change_type, tmdb_id,
+                            original_name, popularity, adult
+                        ) VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        added + removed,
+                    )
+                self.persist_inventory_completeness()
             elif export_kind == ExportKind.KEYWORD.value:
                 sql = """
                     INSERT INTO keywords (id, name) VALUES (?, ?)
@@ -1562,8 +1666,11 @@ class CatalogStore:
         added_records: Iterable[dict[str, Any]],
         removed_records: Iterable[dict[str, Any]],
         snapshot_token: str,
+        *,
+        transactional: bool = True,
     ) -> int:
-        with self.connection:
+        transaction_context = self.connection if transactional else nullcontext(self.connection)
+        with transaction_context:
             count = self._replace_inventory_records(movie_records)
             self._replace_snapshot_changes(comparison_date, added_records, removed_records)
             resolved = str(source_path.resolve())
@@ -1604,6 +1711,46 @@ class CatalogStore:
             )
             self._reconcile_tmdb_activity(comparison_date, snapshot_token)
 
+    def _reconcile_tv_activity(self, snapshot_date: str, snapshot_token: str) -> None:
+        if self.get_dashboard_state("last_tv_activity_snapshot") == snapshot_token:
+            return
+        self.connection.execute(
+            """
+            UPDATE media_catalog
+            SET tmdb_active = 0, inactive_since = COALESCE(inactive_since, ?)
+            WHERE media_type = 'tv' AND tmdb_active = 1
+              AND NOT EXISTS (
+                  SELECT 1 FROM tv_id_inventory
+                  WHERE tv_id_inventory.tmdb_id = media_catalog.tmdb_id
+              )
+            """,
+            (snapshot_date,),
+        )
+        self.connection.execute(
+            """
+            UPDATE media_catalog
+            SET tmdb_active = 1, inactive_since = NULL
+            WHERE media_type = 'tv' AND tmdb_active = 0
+              AND EXISTS (
+                  SELECT 1 FROM tv_id_inventory
+                  WHERE tv_id_inventory.tmdb_id = media_catalog.tmdb_id
+              )
+            """
+        )
+        self.connection.execute(
+            """
+            DELETE FROM ingestion_state
+            WHERE media_type = 'tv'
+              AND status = 'not_found'
+              AND EXISTS (
+                  SELECT 1 FROM tv_id_inventory
+                  WHERE tv_id_inventory.tmdb_id = ingestion_state.tmdb_id
+                    AND COALESCE(tv_id_inventory.adult, 0) = 0
+              )
+            """
+        )
+        self._set_dashboard_state("last_tv_activity_snapshot", snapshot_token)
+
     def _reconcile_tmdb_activity(self, snapshot_date: str, snapshot_token: str) -> None:
         if self.get_dashboard_state("last_tmdb_activity_snapshot") == snapshot_token:
             return
@@ -1627,6 +1774,18 @@ class CatalogStore:
               AND EXISTS (
                   SELECT 1 FROM movie_id_inventory
                   WHERE movie_id_inventory.tmdb_id = media_catalog.tmdb_id
+              )
+            """
+        )
+        self.connection.execute(
+            """
+            DELETE FROM ingestion_state
+            WHERE media_type = 'movie'
+              AND status = 'not_found'
+              AND EXISTS (
+                  SELECT 1 FROM movie_id_inventory
+                  WHERE movie_id_inventory.tmdb_id = ingestion_state.tmdb_id
+                    AND COALESCE(movie_id_inventory.adult, 0) = 0
               )
             """
         )
@@ -1719,19 +1878,17 @@ class CatalogStore:
         )
 
     def movie_id_progress(self) -> tuple[int, int]:
-        cached_total = self.get_dashboard_state("movie_inventory_count")
-        if cached_total is not None and cached_total.isdigit():
-            total = int(cached_total)
-        else:
-            total = self.connection.execute(
-                "SELECT COUNT(*) FROM movie_id_inventory"
-            ).fetchone()[0]
+        total = self.connection.execute(
+            "SELECT COUNT(*) FROM movie_id_inventory WHERE COALESCE(adult, 0) = 0"
+        ).fetchone()[0]
         enriched = self.connection.execute(
             """
             SELECT COUNT(*)
             FROM media_catalog m
             JOIN movie_id_inventory i ON i.tmdb_id = m.tmdb_id
             WHERE m.media_type = 'movie'
+              AND COALESCE(i.adult, 0) = 0
+              AND COALESCE(m.adult, 0) = 0
             """
         ).fetchone()[0]
         return total, enriched
@@ -1762,6 +1919,60 @@ class CatalogStore:
         ).fetchone()
         return row[0] if row else None
 
+    def get_inventory_completeness(self) -> dict[str, dict[str, int]]:
+        result: dict[str, dict[str, int]] = {}
+        for media_type, inventory_table in (
+            ("movie", "movie_id_inventory"),
+            ("tv", "tv_id_inventory"),
+        ):
+            rows = self.connection.execute(
+                f"""
+                SELECT
+                    CASE
+                        WHEN COALESCE(inv.adult, 0) = 1 THEN 'adult_excluded'
+                        WHEN mc.tmdb_id IS NULL THEN
+                            CASE
+                                WHEN st.status = 'failed' THEN 'failed'
+                                WHEN st.status = 'not_found' THEN 'not_found'
+                                WHEN st.status = 'rejected' THEN 'rejected'
+                                WHEN st.status = 'fetching' THEN 'pending'
+                                ELSE 'pending'
+                            END
+                        WHEN mc.adult = 1 THEN 'adult_excluded'
+                        WHEN TRIM(COALESCE(mc.title, '')) = ''
+                          OR TRIM(COALESCE(mc.overview, '')) = ''
+                          OR TRIM(COALESCE(mc.original_language, '')) = ''
+                          OR TRIM(COALESCE(mc.status, '')) = ''
+                          OR mc.vote_count IS NULL
+                          OR TRIM(COALESCE(mc.release_date, '')) = ''
+                          OR (? = 'tv' AND mc.number_of_episodes IS NULL)
+                            THEN 'incomplete'
+                        ELSE 'enriched'
+                    END AS bucket,
+                    COUNT(*) AS count
+                FROM {inventory_table} inv
+                LEFT JOIN media_catalog mc
+                  ON mc.media_type = ? AND mc.tmdb_id = inv.tmdb_id
+                LEFT JOIN ingestion_state st
+                  ON st.media_type = ? AND st.tmdb_id = inv.tmdb_id
+                WHERE COALESCE(inv.adult, 0) = 0
+                GROUP BY bucket
+                """,
+                (media_type, media_type, media_type),
+            ).fetchall()
+            result[media_type] = {
+                str(bucket): int(count) for bucket, count in rows
+            }
+        return result
+
+    def persist_inventory_completeness(self) -> dict[str, dict[str, int]]:
+        completeness = self.get_inventory_completeness()
+        self._set_dashboard_state(
+            "inventory_completeness_v1",
+            json.dumps(completeness, separators=(",", ":")),
+        )
+        return completeness
+
     def mark_status(
         self,
         tmdb_id: int,
@@ -1787,10 +1998,10 @@ class CatalogStore:
             if error is not None:
                 self.connection.execute(
                     """
-                    INSERT INTO ingestion_errors (tmdb_id, phase, message, occurred_at)
-                    VALUES (?, ?, ?, ?)
+                    INSERT INTO ingestion_errors (media_type, tmdb_id, phase, message, occurred_at)
+                    VALUES (?, ?, ?, ?, ?)
                     """,
-                    (tmdb_id, status, error, now),
+                    (media_type, tmdb_id, status, error, now),
                 )
 
     def revert_unstarted_fetch(
@@ -1842,6 +2053,24 @@ class CatalogStore:
                       SELECT 1 FROM media_catalog mc
                       WHERE mc.media_type = ingestion_state.media_type
                         AND mc.tmdb_id = ingestion_state.tmdb_id
+                        AND TRIM(COALESCE(mc.title, '')) != ''
+                        AND TRIM(COALESCE(mc.overview, '')) != ''
+                        AND TRIM(COALESCE(mc.original_language, '')) != ''
+                        AND TRIM(COALESCE(mc.status, '')) != ''
+                        AND mc.vote_count IS NOT NULL
+                        AND TRIM(COALESCE(mc.release_date, '')) != ''
+                        AND (mc.media_type != 'tv' OR mc.number_of_episodes IS NOT NULL)
+                        AND (
+                            (mc.media_type = 'movie' AND EXISTS (
+                                SELECT 1 FROM movie_id_inventory inv
+                                WHERE inv.tmdb_id = mc.tmdb_id AND COALESCE(inv.adult, 0) = 0
+                            ))
+                            OR
+                            (mc.media_type = 'tv' AND EXISTS (
+                                SELECT 1 FROM tv_id_inventory inv
+                                WHERE inv.tmdb_id = mc.tmdb_id AND COALESCE(inv.adult, 0) = 0
+                            ))
+                        )
                   )
                 """,
                 (now, media_type),
@@ -2048,15 +2277,25 @@ class CatalogStore:
         return [row[0] for row in rows]
 
     def record_ingestion_error(
-        self, phase: str, message: str, tmdb_id: int | None = None
+        self,
+        phase: str,
+        message: str,
+        tmdb_id: int | None = None,
+        media_type: str | None = None,
     ) -> None:
         with self._write_tx():
             self.connection.execute(
                 """
-                INSERT INTO ingestion_errors (tmdb_id, phase, message, occurred_at)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO ingestion_errors (media_type, tmdb_id, phase, message, occurred_at)
+                VALUES (?, ?, ?, ?, ?)
                 """,
-                (tmdb_id, phase, message, datetime.now(timezone.utc).isoformat()),
+                (
+                    media_type,
+                    tmdb_id,
+                    phase,
+                    message,
+                    datetime.now(timezone.utc).isoformat(),
+                ),
             )
 
     def select_failed_items(
@@ -2104,7 +2343,7 @@ class CatalogStore:
 
     def reconcile_catalog_integrity(
         self, *, reset_fetching: bool = True, recount_tables: bool = False
-    ) -> dict[str, int]:
+    ) -> dict[str, Any]:
         """Heal phantom/missing ingestion_state rows, stranded fetches, adult leaks, and cached counts."""
         now_iso = datetime.now(timezone.utc).isoformat()
         stranded_reset = 0
@@ -2122,6 +2361,13 @@ class CatalogStore:
                 LEFT JOIN ingestion_state st
                   ON st.media_type = mc.media_type AND st.tmdb_id = mc.tmdb_id
                 WHERE mc.adult = 0
+                  AND TRIM(COALESCE(mc.title, '')) != ''
+                  AND TRIM(COALESCE(mc.overview, '')) != ''
+                  AND TRIM(COALESCE(mc.original_language, '')) != ''
+                  AND TRIM(COALESCE(mc.status, '')) != ''
+                  AND mc.vote_count IS NOT NULL
+                  AND TRIM(COALESCE(mc.release_date, '')) != ''
+                  AND (mc.media_type != 'tv' OR mc.number_of_episodes IS NOT NULL)
                   AND (st.status IS NULL OR st.status != 'fetched')
                 ON CONFLICT (media_type, tmdb_id) DO UPDATE SET
                     status = 'fetched',
@@ -2157,11 +2403,13 @@ class CatalogStore:
             if recount_tables:
                 self._recount_all_tables_in_tx()
 
+        completeness = self.persist_inventory_completeness()
         return {
             "strandedReset": stranded_reset,
             "backfilledFetchedState": backfilled,
             "phantomFetchedCleared": phantom_cleared,
             "adultPurged": adult_purged,
+            "inventoryCompleteness": completeness,
         }
 
     def get_raw_payload(self, tmdb_id: int, media_type: str = "movie") -> dict[str, Any] | None:
@@ -3530,6 +3778,45 @@ def inspect_catalog_integrity(
         """
     ).fetchone()[0]
 
+    missing_movie_inventory_catalog = connection.execute(
+        """
+        SELECT COUNT(*)
+        FROM movie_id_inventory inv
+        LEFT JOIN media_catalog mc
+          ON mc.media_type = 'movie' AND mc.tmdb_id = inv.tmdb_id
+        WHERE COALESCE(inv.adult, 0) = 0
+          AND mc.tmdb_id IS NULL
+        """
+    ).fetchone()[0]
+    missing_tv_inventory_catalog = connection.execute(
+        """
+        SELECT COUNT(*)
+        FROM tv_id_inventory inv
+        LEFT JOIN media_catalog mc
+          ON mc.media_type = 'tv' AND mc.tmdb_id = inv.tmdb_id
+        WHERE COALESCE(inv.adult, 0) = 0
+          AND mc.tmdb_id IS NULL
+        """
+    ).fetchone()[0]
+
+    incomplete_catalog_records = connection.execute(
+        """
+        SELECT COUNT(*)
+        FROM media_catalog
+        WHERE adult = 0
+          AND (
+              TRIM(COALESCE(title, '')) = ''
+              OR TRIM(COALESCE(overview, '')) = ''
+              OR TRIM(COALESCE(original_language, '')) = ''
+              OR TRIM(COALESCE(status, '')) = ''
+              OR vote_count IS NULL
+              OR (media_type = 'movie' AND TRIM(COALESCE(release_date, '')) = '')
+              OR (media_type = 'tv' AND TRIM(COALESCE(release_date, '')) = '')
+              OR (media_type = 'tv' AND number_of_episodes IS NULL)
+          )
+        """
+    ).fetchone()[0]
+
     lib_gap_rows = connection.execute(
         """
         SELECT COALESCE(st.status, 'pending') AS eff_status, COUNT(*) AS cnt
@@ -3578,6 +3865,9 @@ def inspect_catalog_integrity(
         and unindexed_catalog == 0
         and adult_leaks == 0
         and stranded_fetching == 0
+        and missing_movie_inventory_catalog == 0
+        and missing_tv_inventory_catalog == 0
+        and incomplete_catalog_records == 0
     )
 
     return {
@@ -3594,6 +3884,9 @@ def inspect_catalog_integrity(
         "fetchedCount": fetched_cnt,
         "phantomFetched": phantom_fetched,
         "unindexedCatalog": unindexed_catalog,
+        "missingMovieInventoryCatalog": missing_movie_inventory_catalog,
+        "missingTvInventoryCatalog": missing_tv_inventory_catalog,
+        "incompleteCatalogRecords": incomplete_catalog_records,
         "libraryMissingTotal": lib_pending + lib_failed + lib_unavailable,
         "libraryPending": lib_pending,
         "libraryFailed": lib_failed,

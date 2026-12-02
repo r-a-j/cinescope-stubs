@@ -38,6 +38,7 @@ from .tmdb_exports import (
     parse_export_date,
     resolve_and_download_latest_pair,
     resolve_and_download_latest_single,
+    validate_export_file,
 )
 from .tmdb_ingest import (
     DEFAULT_DATABASE,
@@ -427,6 +428,14 @@ class DashboardServer(ThreadingHTTPServer):
 
         connection = _readonly_connection(self.database_path)
         try:
+            completeness_row = connection.execute(
+                "SELECT value FROM dashboard_state WHERE key = 'inventory_completeness_v1'"
+            ).fetchone()
+            if completeness_row:
+                try:
+                    inventory_completeness = json.loads(str(completeness_row["value"]))
+                except json.JSONDecodeError:
+                    inventory_completeness = {}
             summary = _catalog_summary(
                 connection, active_user_id=self.active_backup_user_id
             )
@@ -576,8 +585,8 @@ class DashboardServer(ThreadingHTTPServer):
     def progress_snapshot(self) -> dict[str, Any]:
         with self.inventory_lock:
             export_path = self.export_path
-            movie_available = export_path.is_file()
-            if movie_available:
+            movie_file_available = export_path.is_file()
+            if movie_file_available:
                 self._refresh_inventory(export_path)
 
         tv_export_path = self._resolve_tv_export_path()
@@ -586,47 +595,46 @@ class DashboardServer(ThreadingHTTPServer):
         movie_total = movie_enriched = 0
         tv_total = tv_enriched = 0
         lib_total = lib_enriched = 0
+        inventory_completeness: dict[str, Any] = {}
 
         if self.database_path.is_file():
             connection = _readonly_connection(self.database_path)
             try:
-                if movie_available:
-                    cached = connection.execute(
-                        "SELECT value FROM dashboard_state WHERE key = 'movie_inventory_count'"
-                    ).fetchone()
-                    if cached and str(cached["value"]).isdigit():
-                        movie_total = int(cached["value"])
-                    else:
-                        movie_total = connection.execute(
-                            "SELECT COUNT(*) FROM movie_id_inventory"
-                        ).fetchone()[0]
-                    movie_enriched = connection.execute(
-                        """
-                        SELECT COUNT(*)
-                        FROM media_catalog
-                        WHERE media_type = 'movie'
-                          AND tmdb_active = 1
-                          AND adult = 0
-                        """
-                    ).fetchone()[0]
-
-                cached_tv = connection.execute(
-                    "SELECT value FROM dashboard_state WHERE key = 'tv_inventory_count'"
-                ).fetchone()
-                if cached_tv and str(cached_tv["value"]).isdigit():
-                    tv_total = int(cached_tv["value"])
-                else:
-                    tv_total = connection.execute(
-                        "SELECT COUNT(*) FROM tv_id_inventory"
-                    ).fetchone()[0]
+                movie_total = connection.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM movie_id_inventory
+                    WHERE COALESCE(adult, 0) = 0
+                    """
+                ).fetchone()[0]
+                movie_enriched = connection.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM movie_id_inventory inv
+                    JOIN media_catalog m
+                      ON m.media_type = 'movie' AND m.tmdb_id = inv.tmdb_id
+                    WHERE COALESCE(inv.adult, 0) = 0
+                      AND m.tmdb_active = 1
+                      AND COALESCE(m.adult, 0) = 0
+                    """
+                ).fetchone()[0]
+                tv_total = connection.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM tv_id_inventory
+                    WHERE COALESCE(adult, 0) = 0
+                    """
+                ).fetchone()[0]
                 if tv_total > 0:
                     tv_enriched = connection.execute(
                         """
                         SELECT COUNT(*)
-                        FROM media_catalog
-                        WHERE media_type = 'tv'
-                          AND tmdb_active = 1
-                          AND adult = 0
+                        FROM tv_id_inventory inv
+                        JOIN media_catalog m
+                          ON m.media_type = 'tv' AND m.tmdb_id = inv.tmdb_id
+                        WHERE COALESCE(inv.adult, 0) = 0
+                          AND m.tmdb_active = 1
+                          AND COALESCE(m.adult, 0) = 0
                         """
                     ).fetchone()[0]
                 if tv_source is None:
@@ -661,6 +669,21 @@ class DashboardServer(ThreadingHTTPServer):
             finally:
                 connection.close()
 
+        movie_source = export_path.name if movie_file_available else None
+        movie_available = movie_total > 0 or movie_source is not None
+        if not movie_source and self.database_path.is_file():
+            connection = _readonly_connection(self.database_path)
+            try:
+                movie_snap = connection.execute(
+                    "SELECT source_path FROM export_snapshots WHERE export_kind = ?",
+                    (ExportKind.MOVIE.value,),
+                ).fetchone()
+                if movie_snap and movie_snap["source_path"]:
+                    movie_source = Path(str(movie_snap["source_path"])).name
+                    movie_available = True
+            finally:
+                connection.close()
+
         movie_remaining = max(0, movie_total - movie_enriched)
         movie_percent = round(movie_enriched * 100 / movie_total, 2) if movie_total else 0
 
@@ -680,14 +703,14 @@ class DashboardServer(ThreadingHTTPServer):
 
         return {
             "available": movie_available,
-            "source": export_path.name if movie_available else None,
+            "source": movie_source,
             "total": movie_total,
             "enriched": movie_enriched,
             "remaining": movie_remaining,
             "percent": movie_percent,
             "movies": {
                 "available": movie_available,
-                "source": export_path.name if movie_available else None,
+                "source": movie_source,
                 "total": movie_total,
                 "enriched": movie_enriched,
                 "remaining": movie_remaining,
@@ -708,6 +731,7 @@ class DashboardServer(ThreadingHTTPServer):
                 "remaining": combined_remaining,
                 "percent": combined_percent,
             },
+            "inventoryCompleteness": inventory_completeness,
             "library": {
                 "available": lib_total > 0,
                 "total": lib_total,
@@ -1332,14 +1356,23 @@ class DashboardServer(ThreadingHTTPServer):
             conn.close()
 
     def _sync_movie_export_pair(
-        self, run_ctx: RunContext, *, smart_skip: bool = False
+        self,
+        run_ctx: RunContext,
+        *,
+        smart_skip: bool = False,
+        store: CatalogStore | None = None,
+        transactional: bool = True,
+        preflight_pair: tuple[Any, Path, Any, Path] | None = None,
     ) -> dict[str, Any]:
         run_ctx.info(
             f"Resolving latest published Movie daily export pair in {self.export_directory}…"
         )
-        current_date, current_path, previous_date, previous_path = (
-            resolve_and_download_latest_pair(self.export_directory)
-        )
+        if preflight_pair is None:
+            current_date, current_path, previous_date, previous_path = (
+                resolve_and_download_latest_pair(self.export_directory)
+            )
+        else:
+            current_date, current_path, previous_date, previous_path = preflight_pair
         run_ctx.info(
             f"Resolved Movie snapshots: current={current_path.name} ({current_date.isoformat()}), previous={previous_path.name} ({previous_date.isoformat()})"
         )
@@ -1351,14 +1384,19 @@ class DashboardServer(ThreadingHTTPServer):
             if already_synced:
                 file_stat = current_path.stat()
                 with self.inventory_lock, self.db_write_lock:
-                    store = CatalogStore(self.database_path)
+                    local_store = store
+                    owns_store = local_store is None
+                    if local_store is None:
+                        local_store = CatalogStore(self.database_path)
                     try:
-                        store._set_dashboard_state(
+                        local_store._set_dashboard_state(
                             "active_export_path", str(current_path.resolve())
                         )
-                        store.connection.commit()
+                        if owns_store:
+                            local_store.connection.commit()
                     finally:
-                        store.close()
+                        if owns_store:
+                            local_store.close()
                     self.export_path = current_path
                     self.inventory_fingerprint = (
                         str(current_path.resolve()),
@@ -1392,9 +1430,12 @@ class DashboardServer(ThreadingHTTPServer):
             )
             with self.inventory_lock, self.db_write_lock:
                 file_stat = current_path.stat()
-                store = CatalogStore(self.database_path)
+                local_store = store
+                owns_store = local_store is None
+                if local_store is None:
+                    local_store = CatalogStore(self.database_path)
                 try:
-                    count = store.replace_daily_movie_id_inventory(
+                    count = local_store.replace_daily_movie_id_inventory(
                         iter_movie_records(current_path),
                         current_path,
                         current_date.isoformat(),
@@ -1404,9 +1445,11 @@ class DashboardServer(ThreadingHTTPServer):
                         self._snapshot_token(
                             current_path, file_stat.st_size, file_stat.st_mtime_ns
                         ),
+                        transactional=transactional,
                     )
                 finally:
-                    store.close()
+                    if owns_store:
+                        local_store.close()
                 self.inventory_fingerprint = (
                     str(current_path.resolve()),
                     file_stat.st_size,
@@ -1444,7 +1487,43 @@ class DashboardServer(ThreadingHTTPServer):
 
         comparison: dict[str, Any] | None = None
         synced_summary: dict[str, Any] = {}
+        preflight: dict[str, tuple[Any, Path, int]] = {}
+        movie_preflight_pair: tuple[Any, Path, Any, Path] | None = None
+        batch_store: CatalogStore | None = None
         try:
+            if is_all:
+                run_ctx.info("Preflighting all 7 exports before database changes…")
+                if ExportKind.MOVIE.value not in kinds:
+                    pass
+                else:
+                    (
+                        movie_current,
+                        movie_current_path,
+                        movie_previous,
+                        movie_previous_path,
+                    ) = resolve_and_download_latest_pair(self.export_directory)
+                    movie_preflight_pair = (
+                        movie_current,
+                        movie_current_path,
+                        movie_previous,
+                        movie_previous_path,
+                    )
+                    preflight[ExportKind.MOVIE.value] = (
+                        movie_current,
+                        movie_current_path,
+                        validate_export_file(movie_current_path, ExportKind.MOVIE.value),
+                    )
+                for kind in kinds:
+                    if kind == ExportKind.MOVIE.value:
+                        continue
+                    snap_date, snap_path, validated_count = resolve_and_download_latest_single(
+                        self.export_directory, export_kind=kind
+                    )
+                    preflight[kind] = (snap_date, snap_path, validated_count)
+                run_ctx.info("All 7 exports preflighted successfully; starting atomic database sync…")
+                batch_store = CatalogStore(self.database_path)
+                batch_store.connection.execute("BEGIN")
+
             for idx, kind in enumerate(kinds):
                 label = EXPORT_LABELS.get(kind, kind)
                 with self.ingestion_lock:
@@ -1457,7 +1536,13 @@ class DashboardServer(ThreadingHTTPServer):
                     )
 
                 if kind == ExportKind.MOVIE.value:
-                    comparison = self._sync_movie_export_pair(run_ctx, smart_skip=is_all)
+                    comparison = self._sync_movie_export_pair(
+                        run_ctx,
+                        smart_skip=is_all,
+                        store=batch_store,
+                        transactional=not is_all,
+                        preflight_pair=movie_preflight_pair,
+                    )
                     synced_summary[kind] = {
                         "snapshot": self.export_path.name,
                         "rows": comparison.get("currentCount", 0),
@@ -1466,9 +1551,12 @@ class DashboardServer(ThreadingHTTPServer):
                         self.export_refresh["comparison"] = comparison
                 else:
                     run_ctx.info(f"[{idx + 1}/{len(kinds)}] Resolving latest {label} export…")
-                    snap_date, snap_path, validated_count = resolve_and_download_latest_single(
-                        self.export_directory, export_kind=kind
-                    )
+                    if is_all and kind in preflight:
+                        snap_date, snap_path, validated_count = preflight[kind]
+                    else:
+                        snap_date, snap_path, validated_count = resolve_and_download_latest_single(
+                            self.export_directory, export_kind=kind
+                        )
                     already_synced, existing_rows = (
                         self._is_export_already_synced(kind, snap_date.isoformat(), snap_path)
                         if is_all
@@ -1489,16 +1577,19 @@ class DashboardServer(ThreadingHTTPServer):
                             f"[{idx + 1}/{len(kinds)}] Bulk-syncing {label} from {snap_path.name} ({validated_count:,} records)…"
                         )
                         with self.db_write_lock:
-                            store = CatalogStore(self.database_path)
+                            store = batch_store or CatalogStore(self.database_path)
+                            owns_store = batch_store is None
                             try:
                                 count = store.sync_export_snapshot(
                                     kind,
                                     iter_export_records(snap_path, kind),
                                     snap_path,
                                     snap_date.isoformat(),
+                                    transactional=not is_all,
                                 )
                             finally:
-                                store.close()
+                                if owns_store:
+                                    store.close()
                         synced_summary[kind] = {
                             "snapshot": snap_path.name,
                             "rows": count,
@@ -1508,9 +1599,17 @@ class DashboardServer(ThreadingHTTPServer):
                             metrics={"completedExports": idx + 1, "totalExports": len(kinds)},
                         )
 
+            if batch_store is not None:
+                batch_store.connection.commit()
+                batch_store.close()
+                batch_store = None
             status = "completed"
             error = None
         except (OSError, RuntimeError, ValueError, sqlite3.Error) as exception:
+            if batch_store is not None:
+                batch_store.connection.rollback()
+                batch_store.close()
+                batch_store = None
             status = "failed"
             error = str(exception)
             run_ctx.error(f"Export sync failed ({export_kind})", exc=exception)

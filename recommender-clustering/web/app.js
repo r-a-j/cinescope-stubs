@@ -50,6 +50,7 @@ const state = {
   pollInFlight: false,
   pollTick: 0,
   detailAbortController: null,
+  recResultsComputed: false,
   hasActiveBackup: false,
   uploadedBackupName: null,
   lastFailedCount: 0
@@ -155,6 +156,9 @@ const elements = {
   recSimilarControls: document.querySelector('#rec-similar-controls'),
   similarSeedLabel: document.querySelector('#similar-seed-label'),
   includeCollectionToggle: document.querySelector('#include-collection-toggle'),
+  clearSelectedBtn: document.querySelector('#clear-selected-btn'),
+  clearDetailBtn: document.querySelector('#clear-detail-btn'),
+  runRecommenderBtn: document.querySelector('#run-recommender-btn'),
   recResultsBody: document.querySelector('#rec-results-body'),
   // Pipeline & Exports
   ingestionStatus: document.querySelector('#ingestion-status'),
@@ -314,6 +318,7 @@ function renderTableSkeletonRows(tbody, rowCount = 8, colCount = 5) {
 function renderDetailSkeleton(titleHint = 'Loading record…') {
   elements.detailTitle.textContent = titleHint;
   elements.detailId.textContent = 'LOADING…';
+  if (elements.clearDetailBtn) elements.clearDetailBtn.disabled = false;
   elements.movieDetail.scrollTop = 0;
 
   const wrap = node('div', 'detail-skel-wrap');
@@ -899,9 +904,6 @@ async function selectMedia(mediaType, tmdbId, titleHint = '') {
     if (controller.signal.aborted) return;
     state.selectedKey.title = record.title || `#${tmdbId}`;
     renderMediaDetail(record);
-    if (state.recMode === 'similar') {
-      loadRecommenderView().catch(() => {});
-    }
     drawGalaxyCanvas();
   } catch (error) {
     if (error.name === 'AbortError') return;
@@ -995,6 +997,7 @@ function renderMediaDetail(record) {
   const mtype = record.media_type || 'movie';
   elements.detailTitle.textContent = record.title || 'Untitled';
   elements.detailId.textContent = `${mtype.toUpperCase()} · ${record.tmdb_id}`;
+  if (elements.clearDetailBtn) elements.clearDetailBtn.disabled = false;
   elements.movieDetail.replaceChildren();
   elements.movieDetail.scrollTop = 0;
 
@@ -2419,14 +2422,48 @@ async function triggerClusteringRun() {
 // ==========================================
 // MULTI-SCENARIO RECOMMENDER LAB
 // ==========================================
+function renderRecommenderIdle() {
+  if (!elements.recResultsBody) return;
+  let message = 'Results are ready to compute. Press “Run recommendations” to start.';
+  if (state.recMode === 'similar' && !state.selectedKey) {
+    message = 'No selected record. Pick a movie or TV series, then press “Run recommendations”.';
+  } else if (state.recMode === 'vibe') {
+    message = 'Enter a vibe and press “Search vibe”, or run the current query.';
+  } else if (!state.hasActiveBackup) {
+    message = 'No backup selected. Upload a CineScope backup, then press “Run recommendations”.';
+  }
+  elements.recResultsBody.replaceChildren(node('div', 'empty-inline', message));
+}
+
+function clearSelectedRecord() {
+  if (state.detailAbortController) {
+    state.detailAbortController.abort();
+  }
+  state.selectedKey = null;
+  state.recResultsComputed = false;
+  if (elements.detailTitle) elements.detailTitle.textContent = 'Pick a movie or series';
+  if (elements.detailId) elements.detailId.textContent = '—';
+  if (elements.clearDetailBtn) elements.clearDetailBtn.disabled = true;
+  if (elements.movieDetail) {
+    const empty = node('div', 'detail-empty');
+    empty.append(node('span', '', '◉'), node('p', '', 'Select any Movie, TV Series, Cluster point, or Recommendation card to inspect details.'));
+    elements.movieDetail.replaceChildren(empty);
+  }
+  updateSelectedRowHighlight();
+  galaxySelectedIndex = -1;
+  drawGalaxyCanvas();
+  renderRecommenderIdle();
+}
+
 function setRecTab(mode) {
   state.recMode = mode;
+  state.recResultsComputed = false;
   for (const tab of elements.recScenarioTabs?.querySelectorAll('[data-rec-mode]') || []) {
     tab.classList.toggle('active', tab.dataset.recMode === mode);
   }
   if (elements.recVibeControls) elements.recVibeControls.hidden = mode !== 'vibe';
   if (elements.recSimilarControls) elements.recSimilarControls.hidden = mode !== 'similar';
-  loadRecommenderView().catch((err) => showNotice(err.message));
+  renderRecommenderIdle();
 }
 
 function buildRecCard(item) {
@@ -2518,8 +2555,17 @@ function renderBackupRequiredPrompt() {
   elements.recResultsBody.replaceChildren(promptBox);
 }
 
-async function loadRecommenderView() {
+async function runRecommenderView() {
+  state.recResultsComputed = true;
+  await loadRecommenderView(true);
+}
+
+async function loadRecommenderView(force = false) {
   if (!elements.recResultsBody || !state.phase2ApiAvailable) return;
+  if (!force && !state.recResultsComputed) {
+    renderRecommenderIdle();
+    return;
+  }
   const mode = state.recMode;
   const mediaFilter = elements.recMediaFilter?.value || 'all';
 
@@ -3581,25 +3627,40 @@ if (elements.recScenarioTabs) {
 }
 if (elements.recMediaFilter) {
   elements.recMediaFilter.addEventListener('change', () => {
-    loadRecommenderView().catch((err) => showNotice(err.message));
+    state.recResultsComputed = false;
+    renderRecommenderIdle();
   });
 }
 if (elements.includeCollectionToggle) {
   elements.includeCollectionToggle.addEventListener('change', () => {
     state.includeCollection = elements.includeCollectionToggle.checked;
-    loadRecommenderView().catch((err) => showNotice(err.message));
+    state.recResultsComputed = false;
+    renderRecommenderIdle();
   });
+}
+if (elements.runRecommenderBtn) {
+  elements.runRecommenderBtn.addEventListener('click', () => {
+    runRecommenderView().catch((err) => showNotice(err.message));
+  });
+}
+if (elements.clearSelectedBtn) {
+  elements.clearSelectedBtn.addEventListener('click', clearSelectedRecord);
+}
+if (elements.clearDetailBtn) {
+  elements.clearDetailBtn.addEventListener('click', clearSelectedRecord);
 }
 if (elements.runVibeBtn) {
   elements.runVibeBtn.addEventListener('click', () => {
-    loadRecommenderView().catch((err) => showNotice(err.message));
+    state.recResultsComputed = true;
+    loadRecommenderView(true).catch((err) => showNotice(err.message));
   });
 }
 if (elements.vibeQueryInput) {
   elements.vibeQueryInput.addEventListener('keydown', (event) => {
     if (event.key === 'Enter') {
       event.preventDefault();
-      loadRecommenderView().catch((err) => showNotice(err.message));
+      state.recResultsComputed = true;
+      loadRecommenderView(true).catch((err) => showNotice(err.message));
     }
   });
 }
