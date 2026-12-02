@@ -8,6 +8,7 @@ import unittest
 from datetime import date
 from http.client import IncompleteRead
 from pathlib import Path
+from typing import Callable
 from unittest.mock import patch
 from urllib.error import HTTPError
 
@@ -28,6 +29,8 @@ from recommender_clustering.tmdb_ingest import (
     ingestion_status_for_http_error,
     iter_movie_ids,
     iter_movie_records,
+    hydrate_user_library,
+    retry_failed_records,
 )
 
 
@@ -289,6 +292,62 @@ class CatalogStoreTests(unittest.TestCase):
         ).fetchone()
         self.assertEqual(row, ("tv", 101, "failed"))
 
+    def test_retry_callbacks_record_media_type_for_library_flows(self) -> None:
+        class RetryClient:
+            def __init__(
+                self,
+                *args: object,
+                retry_callback: Callable[[int, str, str], None] | None = None,
+                **kwargs: object,
+            ):
+                self.retry_callback = retry_callback
+
+            def _report_retry(self, tmdb_id: int, media_type: str) -> None:
+                if self.retry_callback is not None:
+                    self.retry_callback(tmdb_id, "temporary network error", media_type)
+
+            def fetch_tv(self, tmdb_id: int, language: str) -> None:
+                self._report_retry(tmdb_id, "tv")
+                raise RuntimeError("request failed")
+
+            def fetch_movie(self, tmdb_id: int, language: str) -> None:
+                self._report_retry(tmdb_id, "movie")
+                raise RuntimeError("request failed")
+
+        with self.subTest(flow="library"):
+            with (
+                patch("recommender_clustering.tmdb_ingest.TmdbClient", RetryClient),
+                patch.object(
+                    CatalogStore,
+                    "select_missing_user_library_items",
+                    return_value=[("tv", 202)],
+                ),
+            ):
+                hydrate_user_library(self.database_path, "test-token")
+
+            row = self.store.connection.execute(
+                "SELECT media_type, phase FROM ingestion_errors "
+                "WHERE phase = 'library_retry' ORDER BY error_id DESC LIMIT 1"
+            ).fetchone()
+            self.assertEqual(row, ("tv", "library_retry"))
+
+        with self.subTest(flow="failed retry"):
+            with (
+                patch("recommender_clustering.tmdb_ingest.TmdbClient", RetryClient),
+                patch.object(
+                    CatalogStore,
+                    "select_failed_items",
+                    return_value=[("tv", 203)],
+                ),
+            ):
+                retry_failed_records(self.database_path, "test-token")
+
+            row = self.store.connection.execute(
+                "SELECT media_type, phase FROM ingestion_errors "
+                "WHERE phase = 'failed_retry' ORDER BY error_id DESC LIMIT 1"
+            ).fetchone()
+            self.assertEqual(row, ("tv", "failed_retry"))
+
     def test_inventory_completeness_is_persisted_by_media_type(self) -> None:
         source = Path(self.temp_dir.name) / "tv_ids.json"
         self.store.sync_export_snapshot(
@@ -522,7 +581,7 @@ class TmdbClientTests(unittest.TestCase):
     def test_retries_429_and_midstream_socket_errors(self) -> None:
         attempts = 0
         delays: list[float] = []
-        retries: list[tuple[int, str]] = []
+        retries: list[tuple[int, str, str]] = []
 
         def opener(request: object, timeout: float) -> io.BytesIO:
             nonlocal attempts
@@ -550,7 +609,9 @@ class TmdbClientTests(unittest.TestCase):
             max_retries=4,
             opener=opener,
             sleep=delays.append,
-            retry_callback=lambda tmdb_id, message: retries.append((tmdb_id, message)),
+            retry_callback=lambda tmdb_id, message, media_type: retries.append(
+                (tmdb_id, message, media_type)
+            ),
         )
 
         self.assertEqual(client.fetch_movie(101)["id"], 101)

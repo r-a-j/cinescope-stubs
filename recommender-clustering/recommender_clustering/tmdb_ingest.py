@@ -175,7 +175,7 @@ class TmdbClient:
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
         stop_event: threading.Event | None = None,
-        retry_callback: Callable[[int, str], None] | None = None,
+        retry_callback: Callable[[int, str, str], None] | None = None,
     ):
         if not access_token.strip():
             raise ValueError("TMDB access token cannot be empty")
@@ -250,7 +250,7 @@ class TmdbClient:
                             else None
                         )
                         delay = header_retry if header_retry is not None else min(2**attempt, 60)
-                        self._report_retry(tmdb_id, str(error), attempt, delay)
+                        self._report_retry(tmdb_id, str(error), attempt, delay, entity_path)
                         self._wait(delay)
                         continue
                 raise TmdbApiError(error.code, error.reason) from error
@@ -268,7 +268,7 @@ class TmdbClient:
                         f"{self.max_retries + 1} attempts: {error}"
                     ) from error
                 delay = min(2**attempt, 60)
-                self._report_retry(tmdb_id, str(error), attempt, delay)
+                self._report_retry(tmdb_id, str(error), attempt, delay, entity_path)
                 self._wait(delay)
         raise RuntimeError("TMDB retry loop exited unexpectedly")
 
@@ -291,11 +291,14 @@ class TmdbClient:
         else:
             self.sleep(seconds)
 
-    def _report_retry(self, tmdb_id: int, message: str, attempt: int, delay: float) -> None:
+    def _report_retry(
+        self, tmdb_id: int, message: str, attempt: int, delay: float, media_type: str
+    ) -> None:
         if self.retry_callback is not None:
             self.retry_callback(
                 tmdb_id,
                 f"{message}; retry {attempt + 1}/{self.max_retries} in {delay:g}s",
+                media_type,
             )
 
 
@@ -353,8 +356,13 @@ def ingest_export(
 
     store = CatalogStore(database_path, write_lock=db_write_lock)
 
-    def record_retry(tmdb_id: int, message: str) -> None:
-        store.record_ingestion_error("retry", message, tmdb_id, media_type)
+    def record_retry(tmdb_id: int, message: str, request_media_type: str) -> None:
+        store.record_ingestion_error(
+            "retry",
+            message,
+            tmdb_id,
+            request_media_type if request_media_type in {"movie", "tv"} else None,
+        )
 
     client = TmdbClient(
         access_token,
@@ -689,7 +697,12 @@ def hydrate_user_library(
         access_token,
         request_interval=1 / requests_per_second,
         stop_event=stop_event,
-        retry_callback=lambda tid, msg: store.record_ingestion_error("library_retry", msg, tid, media_type),
+        retry_callback=lambda tid, msg, item_media_type: store.record_ingestion_error(
+            "library_retry",
+            msg,
+            tid,
+            item_media_type if item_media_type in {"movie", "tv"} else None,
+        ),
     )
 
     try:
@@ -729,7 +742,12 @@ def retry_failed_records(
         access_token,
         request_interval=1 / requests_per_second,
         stop_event=stop_event,
-        retry_callback=lambda tid, msg: store.record_ingestion_error("failed_retry", msg, tid, media_type),
+        retry_callback=lambda tid, msg, item_media_type: store.record_ingestion_error(
+            "failed_retry",
+            msg,
+            tid,
+            item_media_type if item_media_type in {"movie", "tv"} else None,
+        ),
     )
     try:
         store.reset_interrupted_fetches("movie")
