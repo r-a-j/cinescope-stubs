@@ -4,7 +4,7 @@ The Recommender Lab is a local research dashboard for importing TMDB catalog dat
 
 Open the running dashboard at <http://127.0.0.1:8000/>.
 
-The screenshots in this guide were captured from the running dashboard. Catalog totals and export dates change over time. Personal recommendation cards and personal taste details are intentionally not included in the screenshots.
+**Screenshot notice:** the images in this guide were captured from an earlier dashboard version. In particular, the cluster image predates the current 3D view, and some controls and labels have changed. Catalog totals and export dates in those images are historical. Replace them before presenting the guide as a current product walkthrough. Personal recommendation cards and taste details should use synthetic or anonymized data.
 
 ## 1. Start Here
 

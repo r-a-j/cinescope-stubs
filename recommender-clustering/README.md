@@ -27,7 +27,7 @@ The dashboard uses a local SQLite database and runs on `http://127.0.0.1:8000`. 
 
 - Builds dense multi-view catalog features from synopsis/review text, genres, keywords, creators, cast, networks, collections, language, and era.
 - Uses TF-IDF/LSA, UMAP, and HDBSCAN or K-Means.
-- Produces and stores a 2D cluster projection for browser visualization.
+- Produces a 3D projection for interactive WebGL2 visualization.
 - Supports:
   - Personal recommendations based on grouped taste signals
   - Themed recommendation lanes
@@ -38,6 +38,8 @@ The dashboard uses a local SQLite database and runs on `http://127.0.0.1:8000`. 
 ### Browser dashboard
 
 The dashboard provides catalog search and filtering, record details, TMDB artwork, raw JSON, cast/crew, streaming providers, backup upload, taste controls, enrichment controls, export synchronization, cluster controls, recommendation labs, run logs, and database diagnostics.
+
+Clustering currently constructs the feature matrix in memory. MiniBatch K-Means changes how the estimator is updated; it does not make the feature pipeline streaming or guarantee safe processing of multi-million-record catalogs. See the [project overview](../README.md#current-scope-and-engineering-constraints) for scope and scale limitations.
 
 ## Data Model
 
