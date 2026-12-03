@@ -272,15 +272,15 @@
             <section id="user-lab" class="panel user-panel">
               <div class="panel-heading">
                 <div>
-                  <div class="eyebrow">02 <span class="eyebrow-line"></span> CINESCOPE USER BACKUP &amp; TASTE DNA</div>
-                  <h2>Personal taste profile &amp; islands</h2>
+                  <div class="eyebrow">02 <span class="eyebrow-line"></span> CINESCOPE USER BACKUP &amp; TASTE PROFILE</div>
+                  <h2>Personal taste profile</h2>
                 </div>
                 <span id="user-profile-badge" class="status-badge">NO BACKUP SELECTED</span>
               </div>
               <div class="user-import-bar">
                 <div class="user-import-copy">
                   <strong id="user-import-title">No CineScope Backup Selected</strong>
-                  <span id="user-import-subtitle">Upload a CineScope backup (.json) manually to compute Taste Islands and unlock personalized recommendations.</span>
+                  <span id="user-import-subtitle">Upload a CineScope backup (.json) to build a taste profile and enable personalized recommendations.</span>
                 </div>
                 <div class="user-import-actions">
                   <label class="file-upload-btn" for="backup-file-input">
@@ -294,11 +294,11 @@
               <div id="user-stats-strip" class="user-stats-strip"></div>
               <div class="user-dna-section">
                 <div class="section-mini-head">
-                  <strong>LEARNED MULTI-CENTROID TASTE ISLANDS</strong>
-                  <small id="islands-subtitle">Distinct sub-profiles learned from watched, completed TV &amp; high-intent picks</small>
+                  <strong>USER TASTE CLUSTERS</strong>
+                  <small id="islands-subtitle">Distinct taste groups derived from watched, completed TV, and high-intent selections</small>
                 </div>
                 <div id="taste-islands-grid" class="taste-islands-grid">
-                  <div class="empty-inline">No backup JSON selected. Upload your CineScope backup above to analyze your watch history and Taste Islands.</div>
+                  <div class="empty-inline">No backup JSON selected. Upload your CineScope backup to analyze your watch history and build taste clusters.</div>
                 </div>
               </div>
               <details class="user-extras-drawer">
@@ -371,18 +371,18 @@
                 </div>
               </div>
               <div id="rec-scenario-tabs" class="change-tabs rec-tabs" role="tablist">
-                <button class="change-tab active" type="button" role="tab" data-rec-mode="discover">Personal Picks (Discover)</button>
-                <button class="change-tab" type="button" role="tab" data-rec-mode="lanes">CineScope Swimlanes</button>
-                <button class="change-tab" type="button" role="tab" data-rec-mode="watchlist">CineMatch Watchlist</button>
+                <button class="change-tab active" type="button" role="tab" data-rec-mode="discover">Personal picks</button>
+                <button class="change-tab" type="button" role="tab" data-rec-mode="lanes">Themed lanes</button>
+                <button class="change-tab" type="button" role="tab" data-rec-mode="watchlist">Watchlist ranking</button>
                 <button class="change-tab" type="button" role="tab" data-rec-mode="similar">Similar to Selected</button>
-                <button class="change-tab" type="button" role="tab" data-rec-mode="vibe">Semantic Vibe Search</button>
+                <button class="change-tab" type="button" role="tab" data-rec-mode="vibe">Semantic search</button>
               </div>
               <div id="rec-vibe-controls" class="rec-subbar" hidden>
                 <label class="search-box">
                   <span aria-hidden="true">✦</span>
-                  <input id="vibe-query-input" type="search" placeholder="Describe a theme or vibe (e.g. time loop mystery, indian courtroom thriller, dystopia)…" autocomplete="off">
+                  <input id="vibe-query-input" type="search" placeholder="Describe a theme (e.g. time loop mystery, Indian courtroom thriller, dystopia)…" autocomplete="off">
                 </label>
-                <button id="run-vibe-btn" class="secondary-button" type="button">Search vibe <span>→</span></button>
+                <button id="run-vibe-btn" class="secondary-button" type="button">Search <span>→</span></button>
               </div>
               <div id="rec-similar-controls" class="rec-subbar" hidden>
                 <span id="similar-seed-label" class="rec-seed-note">Select a Movie or TV Series in the catalog to inspect hybrid neighbors.</span>
@@ -393,7 +393,7 @@
                 <button id="clear-selected-btn" class="secondary-button compact-secondary" type="button">Clear selected record</button>
               </div>
               <div id="rec-results-body" class="rec-results-body">
-                <div class="empty-inline">No personal backup JSON selected. Upload a CineScope backup above, or switch to Similar / Semantic Vibe Search.</div>
+                <div class="empty-inline">No personal backup JSON selected. Upload a CineScope backup, or switch to Similar / Semantic Search.</div>
               </div>
             </section>
 
@@ -444,9 +444,9 @@
                       <label class="option-field">
                         <span>PACING</span>
                         <select id="rps-select" aria-label="Requests per second">
-                          <option value="5">5 req/s (Safe)</option>
-                          <option value="15" selected>15 req/s (Fast)</option>
-                          <option value="25">25 req/s (Turbo)</option>
+                          <option value="5">5 requests/sec — conservative</option>
+                          <option value="15" selected>15 requests/sec — standard</option>
+                          <option value="25">25 requests/sec — high</option>
                         </select>
                       </label>
                       <label class="option-field">

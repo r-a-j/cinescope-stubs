@@ -1,18 +1,18 @@
 # CineScope Recommender & Clustering Engine
 
-Standalone Python recommendation, clustering, and semantic search engine built as the ML subsystem for **[CineScope](https://cinescope-rho.vercel.app/tabs/discover)**, my Android and Web movie/TV discovery app (portfolio write-up at [rajpawar.in](https://rajpawar.in)).
+Python recommendation, clustering, and semantic search system for [CineScope](https://cinescope-rho.vercel.app/tabs/discover), an Android and web movie/TV discovery application. This project implements the catalog ingestion and recommendation research pipeline used to evaluate movie and TV ranking strategies.
 
 The main ML and data engineering codebase lives in [`recommender-clustering/`](./recommender-clustering/).
 
-## What It Does (At a Glance)
+## System Overview
 
 | Area | Implementation |
 | :--- | :--- |
-| **Catalog Ingestion** | Tracks **1,517,957** TMDB IDs (Movies + TV) with daily snapshot diffing, rate-limit pacing, resumable retries, and **67,196** enriched records stored in normalized SQLite with `zlib`-compressed JSON payloads. |
-| **Feature Engineering** | Combines synopsis/review text (`TF-IDF/LSA`), genres and genre pairs, keywords, cast/crew, collections, networks, language, era, TMDB graph edges, and Bayesian weighted ratings behind a `ds_eligible` quality gate. |
-| **Scalable Clustering** | Runs **HDBSCAN** (switching automatically to **MiniBatch K-Means** above 30,000 titles) and **UMAP / SVD** 3D projections rendered on the GPU via **WebGL2** with no display sampling cap. |
-| **Ranking & Search** | Multi-modal **Taste Islands** with diversity re-ranking, Swimlanes, Watchlist scoring, hybrid item-to-item similarity, and local natural-language **Semantic Vibe Search** (no LLM call required). |
-| **Testing** | Automated `unittest` suite covering ingestion, SQLite normalization, CineScope backup import, adult filtering, retries, clustering, ranking, and dashboard endpoints. |
+| **Catalog ingestion** | Tracks **1,517,957** TMDB IDs (movies and TV) with daily snapshot diffing, request pacing, resumable retries, and normalized SQLite storage. Enriched records retain `zlib`-compressed TMDB payloads. |
+| **Feature engineering** | Builds features from synopsis and review text (`TF-IDF/LSA`), genres, genre pairs, keywords, cast and crew, collections, networks, language, release era, TMDB graph edges, and Bayesian weighted ratings. A `ds_eligible` gate filters low-quality catalog entries. |
+| **Clustering** | Runs HDBSCAN or MiniBatch K-Means based on catalog size and generates UMAP or SVD projections for a WebGL2 dashboard. |
+| **Ranking and search** | Combines user taste vectors, item similarity, weighted ratings, favorite people, franchise signals, and diversity re-ranking. It also supports local semantic search over title and keyword text. |
+| **Verification** | Uses `unittest` to cover ingestion, SQLite normalization, CineScope backup import, adult-content filtering, retries, clustering, ranking, and dashboard endpoints. |
 
 ---
 
@@ -21,8 +21,8 @@ The main ML and data engineering codebase lives in [`recommender-clustering/`](.
 ### 1. TMDB Catalog Ingestion & Daily Snapshot Diffing
 ![TMDB catalog coverage and daily snapshot diffing](./recommender-clustering/docs/screenshots/01-overview-and-coverage.png)
 
-### 2. Multi-Scenario Recommender & Semantic Vibe Search
-![Semantic vibe search results in Recommender Lab](./recommender-clustering/docs/screenshots/06-recommender-lab-vibe.png)
+### 2. Recommendation Scenarios and Semantic Search
+![Recommendation and semantic search results in Recommender Lab](./recommender-clustering/docs/screenshots/06-recommender-lab-vibe.png)
 
 ### 3. UMAP + HDBSCAN Cluster Galaxy
 ![Cluster galaxy visualization](./recommender-clustering/docs/screenshots/08-cluster-galaxy.png)
@@ -38,7 +38,7 @@ flowchart LR
     B --> D
     D --> E["Multi-View Features (TF-IDF/LSA + Metadata + Graph)"]
     E --> F["Clustering & Projection (HDBSCAN / MiniBatch K-Means / UMAP / SVD)"]
-    E --> G["Multi-Scenario Recommender (Taste Islands, Hybrid Similarity, Vibe Search)"]
+    E --> G["Recommendation Engine (Taste Profiles, Hybrid Similarity, Semantic Search)"]
     F --> H["Local Dashboard & WebGL2 Renderer (dashboard.py)"]
     G --> H
 ```
@@ -53,7 +53,7 @@ flowchart LR
 | [`recommender_clustering/tmdb_ingest.py`](./recommender-clustering/recommender_clustering/tmdb_ingest.py) | Popularity-prioritized TMDB enrichment with request pacing, retries, and stop/resume state. |
 | [`recommender_clustering/catalog_store.py`](./recommender-clustering/recommender_clustering/catalog_store.py) | Normalized SQLite storage (`(media_type, tmdb_id)` composite key), `zlib` payloads, and `ds_eligible` filtering. |
 | [`recommender_clustering/clustering.py`](./recommender-clustering/recommender_clustering/clustering.py) | Multi-view feature matrix, HDBSCAN / MiniBatch K-Means clustering, and UMAP / SVD projection. |
-| [`recommender_clustering/recommender.py`](./recommender-clustering/recommender_clustering/recommender.py) | Taste-Island discovery, diversity re-ranking, Swimlanes, watchlist scoring, hybrid similarity, and vibe search. |
+| [`recommender_clustering/recommender.py`](./recommender-clustering/recommender_clustering/recommender.py) | Personal ranking, diversity re-ranking, watchlist scoring, hybrid item similarity, and semantic search. |
 | [`recommender_clustering/cinescope_import.py`](./recommender-clustering/recommender_clustering/cinescope_import.py) | Idempotent import of CineScope user libraries, watch progress, and taste signals. |
 | [`recommender_clustering/dashboard.py`](./recommender-clustering/recommender_clustering/dashboard.py) | Local Python HTTP server (`127.0.0.1:8000`) and background projection refresh runner. |
 | [`tests/`](./recommender-clustering/tests/) | Unit and integration tests (`test_models.py`, `test_tmdb_ingest.py`, `test_phase2.py`, `test_dashboard.py`). |

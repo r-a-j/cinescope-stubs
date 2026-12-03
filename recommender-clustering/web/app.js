@@ -391,7 +391,7 @@ function renderRecSkeleton(
   elements.recResultsBody.replaceChildren(container);
 }
 
-function renderIslandsSkeleton(message = 'Analyzing watch history & Multi-Centroid Taste Islands…') {
+function renderIslandsSkeleton(message = 'Analyzing watch history and building taste clusters…') {
   if (!elements.tasteIslandsGrid) return;
   const frag = document.createDocumentFragment();
   for (let i = 0; i < 3; i++) {
@@ -1212,7 +1212,7 @@ function renderMediaDetail(record) {
 }
 
 // ==========================================
-// CINESCOPE USER BACKUP & TASTE ISLANDS
+// CINESCOPE USER BACKUP & TASTE PROFILE
 // ==========================================
 async function loadUserProfile(showSkeleton = true) {
   if (!elements.userStatsStrip) return;
@@ -1222,7 +1222,7 @@ async function loadUserProfile(showSkeleton = true) {
   try {
     profile = await requestJson('/api/cinescope/profile', {
       silent: !state.hasActiveBackup,
-      busyLabel: 'Computing user Taste Islands…'
+      busyLabel: 'Building user taste clusters…'
     });
     state.phase2ApiAvailable = true;
   } catch (err) {
@@ -1244,7 +1244,7 @@ async function loadUserProfile(showSkeleton = true) {
     elements.userProfileBadge.className = 'status-badge';
     elements.userImportTitle.textContent = 'No CineScope Backup Selected';
     elements.userImportSubtitle.textContent =
-      'Upload a CineScope backup (.json) manually to compute Taste Islands and unlock personalized recommendations.';
+      'Upload a CineScope backup (.json) to build a taste profile and enable personalized recommendations.';
     elements.hydrateLibraryBtn.hidden = true;
     elements.hydrateLibraryBtn.disabled = true;
     if (elements.clearBackupBtn) elements.clearBackupBtn.hidden = true;
@@ -1253,7 +1253,7 @@ async function loadUserProfile(showSkeleton = true) {
       node(
         'div',
         'empty-inline',
-        'No backup JSON selected. Upload your CineScope backup above to analyze your watch history and Taste Islands.'
+        'No backup JSON selected. Upload your CineScope backup to analyze your watch history and build taste clusters.'
       )
     );
     elements.userExtrasBody.replaceChildren();
@@ -2428,7 +2428,7 @@ function renderRecommenderIdle() {
   if (state.recMode === 'similar' && !state.selectedKey) {
     message = 'No selected record. Pick a movie or TV series, then press “Run recommendations”.';
   } else if (state.recMode === 'vibe') {
-    message = 'Enter a vibe and press “Search vibe”, or run the current query.';
+    message = 'Enter a theme and press “Search”, or run the current query.';
   } else if (!state.hasActiveBackup) {
     message = 'No backup selected. Upload a CineScope backup, then press “Run recommendations”.';
   }
@@ -2545,7 +2545,7 @@ function renderBackupRequiredPrompt() {
     node(
       'p',
       '',
-      'No personal backup JSON is selected. Upload a CineScope backup file manually to compute Personal Picks, Swimlanes, and Watchlist rankings.'
+      'No personal backup JSON is selected. Upload a CineScope backup to generate personal picks, themed lanes, and watchlist rankings.'
     )
   );
   const uploadBtn = node('button', 'primary-button', 'Upload CineScope backup JSON ↑');
@@ -2610,9 +2610,9 @@ async function loadRecommenderView(force = false) {
         limit: '12'
       });
       const payload = await requestJson(`/api/recommendations/vibe?${params}`, {
-        busyLabel: 'Searching semantic vibe…'
+        busyLabel: 'Running semantic search…'
       });
-      renderRecCardsGrid(payload.results, 'No catalog items matched that semantic vibe query.');
+      renderRecCardsGrid(payload.results, 'No catalog items matched that semantic search query.');
     } finally {
       if (elements.runVibeBtn) elements.runVibeBtn.disabled = false;
     }
@@ -2626,10 +2626,10 @@ async function loadRecommenderView(force = false) {
 
   const skelMsg =
     mode === 'lanes'
-      ? 'Synthesizing personalized CineScope Swimlanes from your Taste Islands…'
+      ? 'Building personalized recommendation lanes from your taste clusters…'
       : mode === 'watchlist'
-        ? 'Ranking your saved Watchlist with CineMatch scoring…'
-        : 'Scoring MMR-diversified picks across your Taste Islands…';
+        ? 'Ranking your saved watchlist…'
+        : 'Ranking recommendations across your taste clusters…';
   renderRecSkeleton(skelMsg, 6, mode === 'lanes');
 
   const params = new URLSearchParams({
@@ -2655,7 +2655,7 @@ async function loadRecommenderView(force = false) {
         node(
           'div',
           'empty-inline',
-          'Need at least a few enriched watched/liked titles to synthesize personalized CineScope Swimlanes.'
+          'Add several enriched watched or liked titles before generating personalized recommendation lanes.'
         )
       );
       return;

@@ -4,7 +4,7 @@ A local Python research workspace for cataloging TMDB content, importing CineSco
 
 The dashboard uses a local SQLite database and runs on `http://127.0.0.1:8000`. Database files and extracted exports are intentionally excluded from Git.
 
-## Implemented Features
+## System Capabilities
 
 ### Catalog and ingestion
 
@@ -27,13 +27,13 @@ The dashboard uses a local SQLite database and runs on `http://127.0.0.1:8000`. 
 
 - Builds dense multi-view catalog features from synopsis/review text, genres, keywords, creators, cast, networks, collections, language, and era.
 - Uses TF-IDF/LSA, UMAP, and HDBSCAN or K-Means.
-- Presents an interactive 2D cluster galaxy.
+- Produces and stores a 2D cluster projection for browser visualization.
 - Supports:
-  - Personal discovery with multiple Taste Islands
-  - CineScope-style swimlanes
-  - CineMatch-style watchlist recommendations
+  - Personal recommendations based on grouped taste signals
+  - Themed recommendation lanes
+  - Watchlist-based recommendations
   - Hybrid item similarity with a franchise/collection option
-  - Natural-language semantic vibe search
+  - Semantic search using a natural-language query
 
 ### Browser dashboard
 

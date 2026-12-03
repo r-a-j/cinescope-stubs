@@ -42,7 +42,7 @@ The sidebar links to these sections:
 | Movie & TV catalog | Search, filter, and inspect enriched titles |
 | CineScope user | Import a backup and inspect the resulting taste profile |
 | Cluster galaxy | Run and explore the persisted UMAP/clustering view |
-| Recommender lab | Try personalized, watchlist, similar-item, and vibe scenarios |
+| Recommender lab | Try personal ranking, watchlist, similar-item, and semantic search scenarios |
 | Ingestion & exports | Enrich titles, synchronize exports, and recover failed work |
 | Run logs | Inspect the history and logs of pipeline operations |
 | Data tables | Inspect the SQLite tables and their current row counts |
@@ -125,7 +125,7 @@ Signals are timestamped in `interaction_events` and contribute to the local tast
 
 The **Explore hybrid similar titles** action opens the Similar to Selected scenario using that title as the seed.
 
-## 5. Import a CineScope Backup and Build Taste DNA
+## 5. Import a CineScope Backup and Build a Taste Profile
 
 ![CineScope backup upload and library hydration controls](screenshots/07-cinescope-backup-import.png)
 
@@ -144,7 +144,7 @@ Adult content is filtered from the recommendation/catalog workflow even if a bac
 
 **Privacy:** a CineScope backup can reveal viewing history and preferences. Keep it local and never add it to a public repository or issue attachment.
 
-### What the profile learns
+### What the profile contains
 
 The profile combines imported library state with dashboard interactions. It can use:
 
@@ -156,7 +156,7 @@ The profile combines imported library state with dashboard interactions. It can 
 - Preferred genres and languages
 - Recent CineScope search history
 
-The profile groups positive examples into multiple **Taste Islands** rather than reducing a person to one genre. The expanded profile drawer shows additional artist, universe, TV-progress, and language information.
+The profile groups positive examples into multiple taste clusters rather than representing a user with one genre vector. The expanded profile view also shows favorite artists, universes, TV progress, and language preferences.
 
 ## 6. Explore the Cluster Galaxy
 
@@ -196,7 +196,7 @@ The recommender does not require a freshly computed UMAP map. It builds or reuse
 
 At the top of the panel, choose whether recommendations should include **Movies & TV**, **Movies only**, or **TV Series only**. Select one of the scenario tabs:
 
-![Semantic vibe search results for a sample catalog query](screenshots/06-recommender-lab-vibe.png)
+![Semantic search results for a sample catalog query](screenshots/06-recommender-lab-vibe.png)
 
 ### A. Personal Picks (Discover)
 
@@ -206,17 +206,17 @@ At the top of the panel, choose whether recommendations should include **Movies 
 4. Review the ranked cards, match explanation, weighted rating, and provider information where available.
 5. Select a card to inspect that title.
 
-Discover excludes already-watched, watchlist, dismissed, disliked, and dropped titles where appropriate. It combines similarity to Taste Islands with genre/language affinity, quality, favorite people, saved-universe and TMDB graph signals, and search intent. A diversity step helps avoid returning many near-duplicates or titles from one collection.
+Discover excludes already-watched, watchlist, dismissed, disliked, and dropped titles where appropriate. It combines similarity to taste clusters with genre and language affinity, quality, favorite people, saved-universe and TMDB graph signals, and search intent. A diversity step avoids returning many near-duplicates or titles from one collection.
 
 With little user history, the recommender has a content/quality/language fallback. More meaningful personalization requires useful positive and negative signals.
 
-### B. CineScope Swimlanes
+### B. Themed Recommendation Lanes
 
-This scenario groups suggestions into horizontal rows organized around the user’s Taste Islands. Each lane contains a separate theme/language/genre-flavored group, with explanations such as the seed titles or favorite artist behind the match.
+This scenario groups suggestions into horizontal recommendation lanes. Each lane is organized around a theme, language, or genre derived from the user's taste clusters. Results include the seed titles or favorite artists that influenced the match.
 
-If there are not enough enriched watched/liked titles to form Taste Islands, add more signals or import and hydrate a backup first.
+If there are not enough enriched watched or liked titles to form taste clusters, add more signals or import and hydrate a backup first.
 
-### C. CineMatch Watchlist
+### C. Watchlist Ranking
 
 This scenario scores titles already saved to the user’s watchlist; it is a way to prioritize the queue, not to create a new watchlist. If a saved title has not been enriched yet, hydrate the library before expecting it to appear here.
 
@@ -230,16 +230,16 @@ This scenario scores titles already saved to the user’s watchlist; it is a way
 
 This hybrid content-based score combines dense feature similarity, genre/keyword overlap, shared directors/creators and cast, TMDB recommendation/similarity edges, and quality/language signals. The collection toggle controls whether same-collection candidates are allowed. Match percentages are relative ranking indicators, not calibrated probabilities.
 
-### E. Semantic Vibe Search
+### E. Semantic Search
 
-1. Select **Semantic Vibe Search**.
+1. Select **Semantic Search**.
 2. Describe a theme or mood in the search box, for example `time loop mystery` or `hopeful science fiction about found family`.
-3. Select **Search vibe** or press Enter.
+3. Select **Search** or press Enter.
 4. Browse the returned cards and explanations.
 
 The search compares the query with local synopsis text and thematic keywords, with genre/title matches and rating quality contributing to ranking. It is a local content-search feature, not a chat/LLM prompt, and does not require a user profile. Terms absent from the local catalog text may produce few matches.
 
-When opening the vibe tab, the UI starts with a default example query. Replace it with your own query and submit again to search for another theme.
+When opening the semantic search tab, the UI starts with an example query. Replace it with a query for another theme and run the search again.
 
 ## 8. Ingestion and Daily Exports
 
@@ -254,7 +254,7 @@ When opening the vibe tab, the UI starts with a default example query. Replace i
    - All TV Series
    - CineScope Library missing titles
    - Retry failed records
-3. Choose request pacing: 5 req/s (Safe), 15 req/s (Fast), or 25 req/s (Turbo).
+3. Choose request pacing: 5 requests/sec (conservative), 15 requests/sec (standard), or 25 requests/sec (high).
 4. Choose **Skip & log failed** or **Pause on first error**.
 5. Select **Start extraction**. Progress and current status appear in the overview and pipeline panel.
 6. Select **Stop extraction** to stop after the in-flight request; a later run skips already fetched titles.
@@ -326,7 +326,7 @@ The Data Tables panel lists the local SQLite tables and live row counts. The sch
 
 ### Search by mood or theme without importing a profile
 
-1. Open **Semantic Vibe Search**.
+1. Open **Semantic Search**.
 2. Enter a short descriptive query such as `time loop mystery`.
 3. Submit the search and inspect the matching titles.
 
@@ -345,8 +345,8 @@ The Data Tables panel lists the local SQLite tables and live row counts. The sch
 | Enrichment reports missing token | Set `TMDB_ACCESS_TOKEN` in the environment or configure the env file before starting the dashboard |
 | Similar scenario asks for a seed | Select a catalog/cluster/recommendation title first |
 | Watchlist scenario is empty | Confirm the backup contains watchlist titles and hydrate missing titles |
-| Swimlanes say there is not enough taste data | Add/import and hydrate watched or liked titles so Taste Islands can be formed |
-| Vibe search returns few/no results | Try different descriptive terms represented in the local synopsis/keyword corpus |
+| Themed lanes report insufficient taste data | Import and hydrate watched or liked titles so taste clusters can be formed |
+| Semantic search returns few or no results | Try different descriptive terms represented in the local synopsis and keyword corpus |
 | Cluster map is unavailable | Wait for the initial full-catalog projection, or select **Recompute all titles**; recommendations can still be used independently |
 | 3D galaxy reports WebGL2 unavailable | Open the dashboard in a browser with WebGL2 enabled; recommendations and catalog browsing remain available |
 | A first recommendation request takes time | The local feature space may be building; the process caches it for later requests |
