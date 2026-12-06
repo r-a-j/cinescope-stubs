@@ -578,6 +578,24 @@ class DashboardServerTests(unittest.TestCase):
         self.assertEqual(snap["status"], "completed")
         self.assertEqual(snap["stored"], 1)
 
+    def test_modular_js_assets_are_served_via_allowlist(self) -> None:
+        for path in (
+            "/js/core.js",
+            "/js/catalog.js",
+            "/js/user-profile.js",
+            "/js/galaxy.js",
+            "/js/recommender.js",
+            "/js/pipeline.js",
+            "/app.js",
+        ):
+            with urlopen(f"{self.base_url}{path}", timeout=3) as response:
+                self.assertEqual(response.status, 200)
+                self.assertIn("javascript", response.headers.get("Content-Type", ""))
+                self.assertGreater(len(response.read()), 50)
+        with self.assertRaises(HTTPError) as ctx:
+            urlopen(f"{self.base_url}/js/not_allowed.js", timeout=3)
+        self.assertEqual(ctx.exception.code, 404)
+
 
 if __name__ == "__main__":
     unittest.main()

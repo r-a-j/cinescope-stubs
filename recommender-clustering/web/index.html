@@ -7,16 +7,26 @@
     <title>CineScope · Recommender Lab</title>
     <link rel="icon" type="image/png" href="/assets/brand/favicon.png">
     <link rel="stylesheet" href="/styles.css">
+    <script src="/js/core.js" defer></script>
+    <script src="/js/catalog.js" defer></script>
+    <script src="/js/user-profile.js" defer></script>
+    <script src="/js/galaxy.js" defer></script>
+    <script src="/js/recommender.js" defer></script>
+    <script src="/js/pipeline.js" defer></script>
     <script src="/app.js" defer></script>
   </head>
   <body>
     <div class="app-shell">
-      <aside class="sidebar">
-        <a class="brand" href="/" aria-label="CineScope Recommender Lab home">
-          <img class="brand-logo" src="/assets/brand/logo-header.svg" alt="CineScope">
-          <img class="brand-icon" src="/assets/brand/favicon.png" alt="CineScope">
-          <span class="brand-copy">RECOMMENDER LAB</span>
-        </a>
+      <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
+      <aside id="sidebar" class="sidebar" aria-label="Primary navigation">
+        <div class="sidebar-top-row">
+          <a class="brand" href="#overview" aria-label="CineScope Recommender Lab home">
+            <img class="brand-logo" src="/assets/brand/logo-header.svg" alt="CineScope">
+            <img class="brand-icon" src="/assets/brand/favicon.png" alt="CineScope">
+            <span class="brand-copy">RECOMMENDER LAB</span>
+          </a>
+          <button id="mobile-menu-close" class="icon-button mobile-menu-close" type="button" aria-label="Close navigation menu">×</button>
+        </div>
         <div class="sidebar-label">WORKSPACE</div>
         <nav class="side-nav" aria-label="Workspace sections">
           <a class="nav-link active" href="#overview" data-section="overview"><span class="nav-icon">◫</span>Overview</a>
@@ -37,12 +47,15 @@
         </div>
       </aside>
 
-      <main class="main-content">
+      <main id="main-content" class="main-content" data-active-view="overview">
         <div id="top-loader" class="top-loader" role="progressbar" aria-label="Loading workspace data" hidden>
           <div class="top-loader-bar"></div>
         </div>
         <header class="topbar">
-          <div class="breadcrumb">RESEARCH <span>/</span> MULTI-ENTITY CATALOG, CLUSTERING &amp; TASTE ENGINE</div>
+          <div class="topbar-left">
+            <button id="mobile-menu-btn" class="icon-button mobile-menu-btn" type="button" aria-label="Open navigation menu" aria-expanded="false">☰</button>
+            <div id="topbar-breadcrumb" class="breadcrumb">RESEARCH <span>/</span> OVERVIEW</div>
+          </div>
           <div class="topbar-actions">
             <span id="global-busy-pill" class="busy-pill" hidden><span class="mini-spinner" aria-hidden="true"></span><span id="global-busy-text">Loading…</span></span>
             <span class="connection-pill"><span class="live-dot"></span>LOCAL SQLITE + UMAP</span>
@@ -50,7 +63,18 @@
           </div>
         </header>
 
-        <section id="overview" class="page-heading">
+        <div id="ingestion-activity" class="progress-activity global-activity-bar" role="status" aria-live="polite" hidden>
+          <span class="progress-spinner" aria-hidden="true"></span>
+          <span class="progress-activity-copy">
+            <strong id="ingestion-activity-label">EXTRACTION IN PROGRESS</strong>
+            <small id="ingestion-activity-detail"></small>
+          </span>
+          <button id="banner-stop-btn" class="secondary-button mini-btn banner-stop-btn" type="button" title="Safely stop extraction after current request">Stop</button>
+        </div>
+
+        <div id="notice" class="notice" role="status" hidden></div>
+
+        <section id="overview" class="page-heading view-overview">
           <div>
             <div class="eyebrow"><span class="eyebrow-line"></span>PHASE 2 · CLUSTERING &amp; PERSONALIZATION</div>
             <h1>Recommendation Engine,<br><em>Catalog, Clusters &amp; Taste Lab.</em></h1>
@@ -63,9 +87,7 @@
           </div>
         </section>
 
-        <div id="notice" class="notice" role="status" hidden></div>
-
-        <section class="catalog-progress" aria-labelledby="progress-heading">
+        <section class="catalog-progress view-overview" aria-labelledby="progress-heading">
           <div class="progress-main">
             <div class="progress-heading-row">
               <div>
@@ -73,14 +95,6 @@
                 <h2 id="progress-heading">TMDB enrichment progress</h2>
               </div>
               <div class="progress-header-right">
-                <div id="ingestion-activity" class="progress-activity" role="status" aria-live="polite" hidden>
-                  <span class="progress-spinner" aria-hidden="true"></span>
-                  <span class="progress-activity-copy">
-                    <strong id="ingestion-activity-label">EXTRACTION IN PROGRESS</strong>
-                    <small id="ingestion-activity-detail"></small>
-                  </span>
-                  <button id="banner-stop-btn" class="secondary-button mini-btn banner-stop-btn" type="button" title="Safely stop extraction after current request">Stop</button>
-                </div>
                 <div class="progress-overall-stat">
                   <span class="progress-overall-label">OVERALL</span>
                   <strong id="progress-percent" class="progress-percent">0%</strong>
@@ -164,7 +178,7 @@
           </div>
         </section>
 
-        <section class="metric-grid" aria-label="Catalog summary">
+        <section class="metric-grid view-overview" aria-label="Catalog summary">
           <article class="metric-card metric-primary">
             <div class="metric-top"><span>CATALOG TITLES</span><span class="metric-icon">▤</span></div>
             <strong id="metric-movies" class="metric-value">—</strong>
@@ -187,7 +201,30 @@
           </article>
         </section>
 
-        <section class="workspace-grid">
+        <section id="overview-shortcuts" class="overview-shortcuts view-overview" aria-label="Workspace quick links">
+          <button class="shortcut-card" type="button" data-jump-section="catalog">
+            <span class="shortcut-icon">▤</span>
+            <div class="shortcut-copy"><strong>Movie &amp; TV Catalog</strong><small>Search, filter, inspect metadata &amp; taste bar</small></div>
+            <span class="shortcut-arrow" aria-hidden="true">→</span>
+          </button>
+          <button class="shortcut-card" type="button" data-jump-section="clusters">
+            <span class="shortcut-icon">✦</span>
+            <div class="shortcut-copy"><strong>3D Cluster Galaxy</strong><small>Explore &amp; recompute 3D manifold clusters</small></div>
+            <span class="shortcut-arrow" aria-hidden="true">→</span>
+          </button>
+          <button class="shortcut-card" type="button" data-jump-section="recommender">
+            <span class="shortcut-icon">◎</span>
+            <div class="shortcut-copy"><strong>Recommender Lab</strong><small>Personal picks, lanes, similar &amp; semantic search</small></div>
+            <span class="shortcut-arrow" aria-hidden="true">→</span>
+          </button>
+          <button class="shortcut-card" type="button" data-jump-section="pipeline" data-jump-tab="mining">
+            <span class="shortcut-icon">⟳</span>
+            <div class="shortcut-copy"><strong>Deep Mining &amp; Pipeline</strong><small>Resumable Raw JSON, IMDb, Wikidata &amp; Exports</small></div>
+            <span class="shortcut-arrow" aria-hidden="true">→</span>
+          </button>
+        </section>
+
+        <section id="workspace-grid" class="workspace-grid">
           <div class="primary-column">
             <section id="catalog" class="panel catalog-panel">
               <div class="panel-heading">
@@ -403,89 +440,134 @@
             <section id="pipeline" class="panel pipeline-panel">
               <div class="panel-heading">
                 <div>
-                  <div class="eyebrow">05 <span class="eyebrow-line"></span> DATA PIPELINE &amp; 7 DAILY EXPORTS</div>
-                  <h2>Ingestion control</h2>
+                  <div class="eyebrow">05 <span class="eyebrow-line"></span> DATA PIPELINE, DEEP MINING &amp; 7 EXPORTS</div>
+                  <h2>Ingestion &amp; Mining Console</h2>
                 </div>
                 <span id="ingestion-status" class="status-badge">IDLE</span>
               </div>
-              <div class="pipeline-content">
-                <div class="pipeline-track" aria-label="Research workflow stages">
-                  <div class="pipeline-stage stage-done">
-                    <span class="stage-node">✓</span>
-                    <div><strong>7 TMDB EXPORTS</strong><small>Movies, TV, People, Keywords…</small></div>
-                  </div>
-                  <div class="pipeline-stage" id="metadata-stage">
-                    <span class="stage-node">02</span>
-                    <div><strong>TMDB METADATA</strong><small id="metadata-stage-note">Ready to enrich</small></div>
-                  </div>
-                  <div class="pipeline-stage stage-done" id="feature-stage">
-                    <span class="stage-node">03</span>
-                    <div><strong>USER &amp; FEATURES</strong><small id="feature-stage-note">TF-IDF + SVD + Graph</small></div>
-                  </div>
-                  <div class="pipeline-stage" id="cluster-stage">
-                    <span class="stage-node">04</span>
-                    <div><strong>CLUSTER &amp; REC</strong><small id="cluster-stage-note">UMAP + HDBSCAN</small></div>
-                  </div>
-                </div>
-                <div class="ingestion-controls">
-                  <div class="ingestion-copy">
-                    <strong id="ingestion-summary">No extraction running</strong>
-                    <span id="ingestion-detail">Enrich Movies, TV Series, or missing titles from your CineScope library.</span>
-                  </div>
-                  <div class="pipeline-options">
-                    <label class="option-field">
-                      <span>TARGET SCOPE</span>
-                      <select id="batch-preset" aria-label="Extraction scope">
-                        <optgroup label="Core TMDB Catalog">
-                          <option value="all_media" selected>All TV &amp; Movies · Full Export (No limit)</option>
-                          <option value="all_movies">All Movies · Full Export (No limit)</option>
-                          <option value="all_tv">All TV Series · Full Export (No limit)</option>
-                          <option value="hydrate_library">CineScope Library · Enrich all missing user Movies &amp; TV</option>
-                          <option value="retry_failed">Recovery · Retry all failed Movies &amp; TV records</option>
-                        </optgroup>
-                        <optgroup label="Raw JSON Archive &amp; Local Indexing">
-                          <option value="backfill_raw_payloads">Backfill · Missing raw JSON (~1.15M Movies &amp; TV)</option>
-                          <option value="refresh_all_raw_payloads">Full Refresh · All Movies &amp; TV raw JSON + lists/translations/images</option>
-                          <option value="reindex_raw_payloads">Local Re-Index · Extract lists/translations/images/credits from Raw JSON (0 API calls)</option>
-                        </optgroup>
-                        <optgroup label="Deep TMDB Mining (Resumable)">
-                          <option value="deep_pages">Deep Pages 2-5 · Paginated TMDB Lists, Reviews &amp; Recommendations</option>
-                          <option value="mine_collections">Collections · Full franchise overviews &amp; parts (~10.2k)</option>
-                          <option value="mine_tv_seasons">TV Seasons &amp; Episodes · Episode ratings, air dates &amp; guest stars</option>
-                          <option value="mine_people">People Biographies · Dates, birthplace &amp; IMDb IDs (favorites + popular)</option>
-                        </optgroup>
-                        <optgroup label="External &amp; Derived Signals (Resumable)">
-                          <option value="sync_imdb">IMDb Public Ratings · Download title.ratings.tsv.gz &amp; upgrade DS eligibility</option>
-                          <option value="mine_wikidata">Wikidata Claims · Awards, nominations, movements &amp; RT/Letterboxd IDs</option>
-                          <option value="compute_momentum">Popularity Momentum · Compute 1d/7d velocity from local daily exports (0 API calls)</option>
-                        </optgroup>
-                      </select>
-                    </label>
-                    <div class="option-grid-2">
-                      <label class="option-field">
-                        <span>PACING</span>
-                        <select id="rps-select" aria-label="Requests per second">
-                          <option value="5">5 req/s (Conservative · 4 workers)</option>
-                          <option value="15">15 req/s (Standard · 8 workers)</option>
-                          <option value="25" selected>25 req/s (Fast · 12 workers)</option>
-                          <option value="35">35 req/s (Turbo · 16 workers)</option>
-                          <option value="40">40 req/s (Max TMDB Safe · 16 workers)</option>
-                        </select>
-                      </label>
-                      <label class="option-field">
-                        <span>ERROR POLICY</span>
-                        <select id="error-policy-select" aria-label="Error handling policy">
-                          <option value="continue" selected>Skip &amp; log failed</option>
-                          <option value="stop">Pause on first error</option>
-                        </select>
-                      </label>
+              <div id="pipeline-tabs" class="change-tabs pipeline-tabs" role="tablist" aria-label="Pipeline sections">
+                <button class="change-tab active" type="button" role="tab" aria-selected="true" data-pipeline-tab="extraction">Extraction control</button>
+                <button class="change-tab" type="button" role="tab" aria-selected="false" data-pipeline-tab="mining">Deep mining hub (9)</button>
+                <button class="change-tab" type="button" role="tab" aria-selected="false" data-pipeline-tab="exports">7 daily exports</button>
+                <button class="change-tab" type="button" role="tab" aria-selected="false" data-pipeline-tab="integrity">Integrity &amp; recovery</button>
+              </div>
+
+              <div class="pipeline-tab-pane" data-pipeline-pane="extraction">
+                <div class="pipeline-content">
+                  <div class="pipeline-track" aria-label="Research workflow stages">
+                    <div class="pipeline-stage stage-done">
+                      <span class="stage-node">✓</span>
+                      <div><strong>7 TMDB EXPORTS</strong><small>Movies, TV, People, Keywords…</small></div>
+                    </div>
+                    <div class="pipeline-stage" id="metadata-stage">
+                      <span class="stage-node">02</span>
+                      <div><strong>TMDB METADATA</strong><small id="metadata-stage-note">Ready to enrich</small></div>
+                    </div>
+                    <div class="pipeline-stage stage-done" id="feature-stage">
+                      <span class="stage-node">03</span>
+                      <div><strong>USER &amp; FEATURES</strong><small id="feature-stage-note">TF-IDF + SVD + Graph</small></div>
+                    </div>
+                    <div class="pipeline-stage" id="cluster-stage">
+                      <span class="stage-node">04</span>
+                      <div><strong>CLUSTER &amp; REC</strong><small id="cluster-stage-note">UMAP + HDBSCAN</small></div>
                     </div>
                   </div>
-                  <div class="batch-actions">
-                    <button id="run-batch" class="primary-button" type="button">Start extraction <span>↗</span></button>
-                    <button id="stop-batch" class="secondary-button" type="button" disabled>Stop extraction</button>
+                  <div class="ingestion-controls">
+                    <div class="ingestion-copy">
+                      <strong id="ingestion-summary">No extraction running</strong>
+                      <span id="ingestion-detail">Enrich Movies, TV Series, or run any resumable deep-mining job.</span>
+                    </div>
+                    <div class="pipeline-options">
+                      <label class="option-field">
+                        <span>TARGET SCOPE</span>
+                        <select id="batch-preset" aria-label="Extraction scope">
+                          <optgroup label="Core TMDB Catalog">
+                            <option value="all_media" selected>All TV &amp; Movies · Full Export (No limit)</option>
+                            <option value="all_movies">All Movies · Full Export (No limit)</option>
+                            <option value="all_tv">All TV Series · Full Export (No limit)</option>
+                            <option value="hydrate_library">CineScope Library · Enrich all missing user Movies &amp; TV</option>
+                            <option value="retry_failed">Recovery · Retry all failed Movies &amp; TV records</option>
+                          </optgroup>
+                          <optgroup label="Raw JSON Archive &amp; Local Indexing">
+                            <option value="backfill_raw_payloads">Backfill · Missing raw JSON (~1.15M Movies &amp; TV)</option>
+                            <option value="refresh_all_raw_payloads">Full Refresh · All Movies &amp; TV raw JSON + lists/translations/images</option>
+                            <option value="reindex_raw_payloads">Local Re-Index · Extract lists/translations/images/credits from Raw JSON (0 API calls)</option>
+                          </optgroup>
+                          <optgroup label="Deep TMDB Mining (Resumable)">
+                            <option value="deep_pages">Deep Pages 2-5 · Paginated TMDB Lists, Reviews &amp; Recommendations</option>
+                            <option value="mine_collections">Collections · Full franchise overviews &amp; parts (~10.2k)</option>
+                            <option value="mine_tv_seasons">TV Seasons &amp; Episodes · Episode ratings, air dates &amp; guest stars</option>
+                            <option value="mine_people">People Biographies · Dates, birthplace &amp; IMDb IDs (favorites + popular)</option>
+                          </optgroup>
+                          <optgroup label="External &amp; Derived Signals (Resumable)">
+                            <option value="sync_imdb">IMDb Public Ratings · Download title.ratings.tsv.gz &amp; upgrade DS eligibility</option>
+                            <option value="mine_wikidata">Wikidata Claims · Awards, nominations, movements &amp; RT/Letterboxd IDs</option>
+                            <option value="compute_momentum">Popularity Momentum · Compute 1d/7d velocity from local daily exports (0 API calls)</option>
+                          </optgroup>
+                        </select>
+                      </label>
+                      <div class="option-grid-2">
+                        <label class="option-field">
+                          <span>PACING</span>
+                          <select id="rps-select" aria-label="Requests per second">
+                            <option value="5">5 req/s (Conservative · 4 workers)</option>
+                            <option value="15">15 req/s (Standard · 8 workers)</option>
+                            <option value="25" selected>25 req/s (Fast · 12 workers)</option>
+                            <option value="35">35 req/s (Turbo · 16 workers)</option>
+                            <option value="40">40 req/s (Max TMDB Safe · 16 workers)</option>
+                          </select>
+                        </label>
+                        <label class="option-field">
+                          <span>ERROR POLICY</span>
+                          <select id="error-policy-select" aria-label="Error handling policy">
+                            <option value="continue" selected>Skip &amp; log failed</option>
+                            <option value="stop">Pause on first error</option>
+                          </select>
+                        </label>
+                      </div>
+                    </div>
+                    <div class="batch-actions">
+                      <button id="run-batch" class="primary-button" type="button">Start extraction <span>↗</span></button>
+                      <button id="stop-batch" class="secondary-button" type="button" disabled>Stop extraction</button>
+                    </div>
                   </div>
                 </div>
+                <div id="ingestion-errors" class="ingestion-errors" aria-live="polite" hidden>
+                  <strong>Recent extraction errors</strong>
+                  <ul id="ingestion-error-list"></ul>
+                </div>
+              </div>
+
+              <div class="pipeline-tab-pane" data-pipeline-pane="mining" hidden>
+                <div class="mining-hub-wrap">
+                  <div class="section-mini-head">
+                    <strong>DEEP MINING &amp; ENRICHMENT HUB (STOP / RESUME ANYTIME)</strong>
+                    <button id="refresh-mining-hub-btn" class="secondary-button mini-btn" type="button">Refresh stats <span>↻</span></button>
+                  </div>
+                  <div id="mining-hub-grid" class="mining-hub-grid">
+                    <div class="empty-inline">Loading deep mining coverage…</div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="pipeline-tab-pane" data-pipeline-pane="exports" hidden>
+                <div class="exports-hub-wrap">
+                  <div class="section-mini-head">
+                    <strong>TMDB DAILY EXPORTS (7 ENTITIES)</strong>
+                    <button id="sync-all-exports-btn" class="secondary-button mini-btn" type="button">Sync all 7 daily exports <span>↻</span></button>
+                  </div>
+                  <div id="exports-sync-progress" class="exports-sync-progress" role="status" aria-live="polite" hidden>
+                    <div class="exports-sync-head">
+                      <span id="exports-sync-phase-label">Preparing export sync…</span>
+                      <strong id="exports-sync-percent">0%</strong>
+                    </div>
+                    <progress id="exports-sync-bar" class="track-bar track-bar-tv" max="100" value="0" aria-label="TMDB daily exports sync progress"></progress>
+                  </div>
+                  <div id="exports-hub-grid" class="exports-hub-grid"></div>
+                </div>
+              </div>
+
+              <div class="pipeline-tab-pane" data-pipeline-pane="integrity" hidden>
                 <div id="integrity-bar" class="integrity-bar">
                   <div class="integrity-copy">
                     <strong>DATA INTEGRITY &amp; FAILED RECOVERY</strong>
@@ -503,33 +585,6 @@
                     <button id="inspect-missed-btn" class="secondary-button mini-btn" type="button">Inspect missed / failed ↗</button>
                     <button id="heal-db-btn" class="secondary-button mini-btn" type="button">Verify &amp; heal DB ✓</button>
                   </div>
-                </div>
-                <div class="mining-hub-wrap">
-                  <div class="section-mini-head">
-                    <strong>DEEP MINING &amp; ENRICHMENT HUB (STOP / RESUME ANYTIME)</strong>
-                    <button id="refresh-mining-hub-btn" class="secondary-button mini-btn" type="button">Refresh stats <span>↻</span></button>
-                  </div>
-                  <div id="mining-hub-grid" class="mining-hub-grid">
-                    <div class="empty-inline">Loading deep mining coverage…</div>
-                  </div>
-                </div>
-                <div class="exports-hub-wrap">
-                  <div class="section-mini-head">
-                    <strong>TMDB DAILY EXPORTS (7 ENTITIES)</strong>
-                    <button id="sync-all-exports-btn" class="secondary-button mini-btn" type="button">Sync all 7 daily exports <span>↻</span></button>
-                  </div>
-                  <div id="exports-sync-progress" class="exports-sync-progress" role="status" aria-live="polite" hidden>
-                    <div class="exports-sync-head">
-                      <span id="exports-sync-phase-label">Preparing export sync…</span>
-                      <strong id="exports-sync-percent">0%</strong>
-                    </div>
-                    <progress id="exports-sync-bar" class="track-bar track-bar-tv" max="100" value="0" aria-label="TMDB daily exports sync progress"></progress>
-                  </div>
-                  <div id="exports-hub-grid" class="exports-hub-grid"></div>
-                </div>
-                <div id="ingestion-errors" class="ingestion-errors" aria-live="polite" hidden>
-                  <strong>Recent extraction errors</strong>
-                  <ul id="ingestion-error-list"></ul>
                 </div>
               </div>
               <p class="privacy-note"><span>●</span> Runs on localhost · popularity-prioritized · policy-filtered · no token sent to browser</p>
@@ -686,9 +741,6 @@
             <div class="heal-confirm-actions">
               <button id="cancel-heal-btn" class="secondary-button" type="button">Cancel</button>
               <button id="confirm-heal-btn" class="primary-button compact-primary" type="button">Start verification ✓</button>
-            </div>
-          </div>
-        </dialog>
             </div>
           </div>
         </dialog>
