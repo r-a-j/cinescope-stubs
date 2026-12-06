@@ -5,12 +5,13 @@ import zlib
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterable, Iterator
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator
 
 from .models import (
     ExportKind,
     InteractionEvent,
     SignalType,
+    compute_blended_rating,
     compute_weighted_rating,
     evaluate_ds_eligibility,
 )
@@ -123,6 +124,8 @@ def _extract_movie_fields(payload: dict[str, Any]) -> dict[str, Any]:
         imdb_id = None
 
     weighted_rating = compute_weighted_rating(vote_average, vote_count)
+    genres_list = payload.get("genres")
+    genre_count = len(genres_list) if isinstance(genres_list, list) else 0
     ds_eligible = int(
         evaluate_ds_eligibility(
             adult=adult_int,
@@ -131,6 +134,10 @@ def _extract_movie_fields(payload: dict[str, Any]) -> dict[str, Any]:
             overview=overview,
             vote_count=vote_count,
             media_type="movie",
+            popularity=popularity,
+            has_imdb=bool(imdb_id),
+            has_poster=bool(payload.get("poster_path")),
+            genre_count=genre_count,
         )
     )
 
@@ -246,6 +253,8 @@ def _extract_tv_fields(payload: dict[str, Any]) -> dict[str, Any]:
         imdb_id = None
 
     weighted_rating = compute_weighted_rating(vote_average, vote_count)
+    genres_list = payload.get("genres")
+    genre_count = len(genres_list) if isinstance(genres_list, list) else 0
     ds_eligible = int(
         evaluate_ds_eligibility(
             adult=adult_int,
@@ -256,6 +265,10 @@ def _extract_tv_fields(payload: dict[str, Any]) -> dict[str, Any]:
             tv_type=tv_type,
             media_type="tv",
             number_of_episodes=num_episodes,
+            popularity=popularity,
+            has_imdb=bool(imdb_id),
+            has_poster=bool(payload.get("poster_path")),
+            genre_count=genre_count,
         )
     )
 
@@ -594,6 +607,117 @@ class CatalogStore:
                 PRIMARY KEY (media_type, tmdb_id, region, title, title_type),
                 FOREIGN KEY (media_type, tmdb_id)
                     REFERENCES media_catalog(media_type, tmdb_id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS tmdb_lists (
+                list_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                favorite_count INTEGER,
+                item_count INTEGER,
+                iso_639_1 TEXT
+            );
+            CREATE TABLE IF NOT EXISTS media_lists (
+                media_type TEXT NOT NULL CHECK (media_type IN ('movie', 'tv')),
+                tmdb_id INTEGER NOT NULL CHECK (tmdb_id > 0),
+                list_id TEXT NOT NULL REFERENCES tmdb_lists(list_id),
+                PRIMARY KEY (media_type, tmdb_id, list_id),
+                FOREIGN KEY (media_type, tmdb_id)
+                    REFERENCES media_catalog(media_type, tmdb_id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS media_translations (
+                media_type TEXT NOT NULL CHECK (media_type IN ('movie', 'tv')),
+                tmdb_id INTEGER NOT NULL CHECK (tmdb_id > 0),
+                iso_639_1 TEXT NOT NULL,
+                iso_3166_1 TEXT NOT NULL DEFAULT '',
+                english_name TEXT,
+                title TEXT,
+                overview TEXT,
+                tagline TEXT,
+                PRIMARY KEY (media_type, tmdb_id, iso_639_1, iso_3166_1),
+                FOREIGN KEY (media_type, tmdb_id)
+                    REFERENCES media_catalog(media_type, tmdb_id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS media_images (
+                media_type TEXT NOT NULL CHECK (media_type IN ('movie', 'tv')),
+                tmdb_id INTEGER NOT NULL CHECK (tmdb_id > 0),
+                image_type TEXT NOT NULL CHECK (image_type IN ('poster', 'backdrop', 'logo')),
+                file_path TEXT NOT NULL,
+                iso_639_1 TEXT,
+                width INTEGER,
+                height INTEGER,
+                vote_average REAL,
+                vote_count INTEGER,
+                PRIMARY KEY (media_type, tmdb_id, image_type, file_path),
+                FOREIGN KEY (media_type, tmdb_id)
+                    REFERENCES media_catalog(media_type, tmdb_id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS imdb_ratings (
+                imdb_id TEXT PRIMARY KEY,
+                average_rating REAL NOT NULL,
+                num_votes INTEGER NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS wikidata_metadata (
+                wikidata_id TEXT PRIMARY KEY,
+                awards_json TEXT,
+                nominations_json TEXT,
+                movements_json TEXT,
+                based_on_json TEXT,
+                rotten_tomatoes_id TEXT,
+                metacritic_id TEXT,
+                letterboxd_id TEXT,
+                award_count INTEGER NOT NULL DEFAULT 0,
+                fetched_at TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'fetched'
+            );
+            CREATE TABLE IF NOT EXISTS tv_seasons (
+                tmdb_id INTEGER NOT NULL CHECK (tmdb_id > 0),
+                season_number INTEGER NOT NULL,
+                name TEXT,
+                overview TEXT,
+                air_date TEXT,
+                episode_count INTEGER,
+                vote_average REAL,
+                poster_path TEXT,
+                fetched_at TEXT NOT NULL,
+                PRIMARY KEY (tmdb_id, season_number)
+            );
+            CREATE TABLE IF NOT EXISTS tv_episodes (
+                tmdb_id INTEGER NOT NULL CHECK (tmdb_id > 0),
+                season_number INTEGER NOT NULL,
+                episode_number INTEGER NOT NULL,
+                name TEXT,
+                overview TEXT,
+                air_date TEXT,
+                runtime INTEGER,
+                vote_average REAL,
+                vote_count INTEGER,
+                still_path TEXT,
+                guest_stars_json TEXT,
+                PRIMARY KEY (tmdb_id, season_number, episode_number)
+            );
+            CREATE TABLE IF NOT EXISTS media_popularity_momentum (
+                media_type TEXT NOT NULL CHECK (media_type IN ('movie', 'tv')),
+                tmdb_id INTEGER NOT NULL CHECK (tmdb_id > 0),
+                latest_date TEXT NOT NULL,
+                latest_popularity REAL NOT NULL DEFAULT 0.0,
+                prev_popularity REAL,
+                delta_1d REAL NOT NULL DEFAULT 0.0,
+                delta_7d REAL NOT NULL DEFAULT 0.0,
+                velocity_ratio REAL NOT NULL DEFAULT 1.0,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (media_type, tmdb_id)
+            );
+            CREATE TABLE IF NOT EXISTS enrichment_progress_state (
+                stage TEXT NOT NULL,
+                entity_type TEXT NOT NULL,
+                entity_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                pages_fetched INTEGER NOT NULL DEFAULT 1,
+                total_pages INTEGER NOT NULL DEFAULT 1,
+                error TEXT,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (stage, entity_type, entity_id)
             );
             CREATE TABLE IF NOT EXISTS ingestion_state (
                 media_type TEXT NOT NULL CHECK (media_type IN ('movie', 'tv')),
@@ -945,6 +1069,22 @@ class CatalogStore:
                 ON user_media_library (user_id, list_state, media_type);
             CREATE INDEX IF NOT EXISTS media_clusters_cluster_idx
                 ON media_clusters (cluster_id, media_type);
+            CREATE INDEX IF NOT EXISTS media_lists_list_idx
+                ON media_lists (list_id, media_type, tmdb_id);
+            CREATE INDEX IF NOT EXISTS media_translations_lang_idx
+                ON media_translations (iso_639_1);
+            CREATE INDEX IF NOT EXISTS media_images_type_idx
+                ON media_images (media_type, tmdb_id, image_type);
+            CREATE INDEX IF NOT EXISTS media_catalog_imdb_idx
+                ON media_catalog (imdb_id)
+                WHERE imdb_id IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS media_catalog_wikidata_idx
+                ON media_catalog (wikidata_id)
+                WHERE wikidata_id IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS tv_episodes_series_idx
+                ON tv_episodes (tmdb_id, season_number);
+            CREATE INDEX IF NOT EXISTS enrichment_progress_stage_idx
+                ON enrichment_progress_state (stage, status, entity_type);
             """
         )
 
@@ -1145,9 +1285,35 @@ class CatalogStore:
         columns = {
             row[1] for row in self.connection.execute("PRAGMA table_info(people)")
         }
-        if "popularity" not in columns:
-            with self.connection:
-                self.connection.execute("ALTER TABLE people ADD COLUMN popularity REAL")
+        people_additions = (
+            ("popularity", "REAL"),
+            ("biography", "TEXT"),
+            ("birthday", "TEXT"),
+            ("deathday", "TEXT"),
+            ("place_of_birth", "TEXT"),
+            ("imdb_id", "TEXT"),
+            ("homepage", "TEXT"),
+            ("details_fetched_at", "TEXT"),
+        )
+        with self.connection:
+            for col_name, col_type in people_additions:
+                if col_name not in columns:
+                    self.connection.execute(f"ALTER TABLE people ADD COLUMN {col_name} {col_type}")
+
+        col_cols = {
+            row[1] for row in self.connection.execute("PRAGMA table_info(collections)")
+        }
+        collection_additions = (
+            ("overview", "TEXT"),
+            ("parts_json", "TEXT"),
+            ("details_fetched_at", "TEXT"),
+        )
+        with self.connection:
+            for col_name, col_type in collection_additions:
+                if col_name not in col_cols:
+                    self.connection.execute(
+                        f"ALTER TABLE collections ADD COLUMN {col_name} {col_type}"
+                    )
 
         fav_cols = {
             row[1] for row in self.connection.execute("PRAGMA table_info(user_favorite_people)")
@@ -1995,7 +2161,7 @@ class CatalogStore:
                 """,
                 (media_type, tmdb_id, status, error, now),
             )
-            if error is not None:
+            if error is not None and status != "rejected":
                 self.connection.execute(
                     """
                     INSERT INTO ingestion_errors (media_type, tmdb_id, phase, message, occurred_at)
@@ -2341,10 +2507,51 @@ class CatalogStore:
         ).fetchall()
         return [(row[0], int(row[1])) for row in rows]
 
+    def select_missing_raw_payload_items(
+        self,
+        *,
+        media_type: str | None = None,
+        limit: int | None = None,
+        include_existing: bool = False,
+    ) -> list[tuple[str, int]]:
+        """Select non-adult catalog (media_type, tmdb_id) rows missing compressed raw JSON (or all when include_existing=True)."""
+        conditions = ["m.adult = 0"]
+        if not include_existing:
+            conditions.append(
+                "NOT EXISTS (SELECT 1 FROM media_raw_payloads p WHERE p.media_type = m.media_type AND p.tmdb_id = m.tmdb_id)"
+            )
+        params: list[Any] = []
+        if media_type in {"movie", "tv"}:
+            conditions.append("m.media_type = ?")
+            params.append(media_type)
+
+        limit_clause = "LIMIT ?" if limit is not None else ""
+        if limit is not None:
+            params.append(int(limit))
+
+        rows = self.connection.execute(
+            f"""
+            SELECT m.media_type, m.tmdb_id
+            FROM media_catalog m
+            WHERE {' AND '.join(conditions)}
+            ORDER BY m.popularity DESC, m.tmdb_id ASC
+            {limit_clause}
+            """,
+            params,
+        ).fetchall()
+        return [(row[0], int(row[1])) for row in rows]
+
     def reconcile_catalog_integrity(
-        self, *, reset_fetching: bool = True, recount_tables: bool = False
+        self,
+        *,
+        reset_fetching: bool = True,
+        recount_tables: bool = False,
+        progress_cb: Callable[[int, int, str], None] | None = None,
     ) -> dict[str, Any]:
         """Heal phantom/missing ingestion_state rows, stranded fetches, adult leaks, and cached counts."""
+        total_steps = 6
+        if progress_cb:
+            progress_cb(1, total_steps, "Resetting stranded fetches & checking content policy…")
         now_iso = datetime.now(timezone.utc).isoformat()
         stranded_reset = 0
         if reset_fetching:
@@ -2352,6 +2559,8 @@ class CatalogStore:
             stranded_reset += self.reset_interrupted_fetches("tv")
         adult_purged = self.purge_adult_content()
 
+        if progress_cb:
+            progress_cb(2, total_steps, "Reconciling media_catalog ↔ ingestion_state index…")
         with self._write_tx():
             backfilled = self.connection.execute(
                 """
@@ -2401,8 +2610,12 @@ class CatalogStore:
                 self._set_dashboard_state("tv_inventory_count", str(tv_inv))
 
             if recount_tables:
+                if progress_cb:
+                    progress_cb(3, total_steps, "Recounting SQLite catalog & link tables…")
                 self._recount_all_tables_in_tx()
 
+        if progress_cb:
+            progress_cb(4, total_steps, "Persisting inventory completeness metrics…")
         completeness = self.persist_inventory_completeness()
         return {
             "strandedReset": stranded_reset,
@@ -2438,7 +2651,7 @@ class CatalogStore:
         fields = _extract_movie_fields(payload)
         collection = fields.pop("_collection")
         compact = fields["ds_eligible"] == 0
-        compressed_blob = None if compact else compress_payload(payload)
+        compressed_blob = compress_payload(payload)
 
         with self._write_tx():
             already_exists = (
@@ -2540,7 +2753,7 @@ class CatalogStore:
         retrieved_at = datetime.now(timezone.utc)
         fields = _extract_tv_fields(payload)
         compact = fields["ds_eligible"] == 0
-        compressed_blob = None if compact else compress_payload(payload)
+        compressed_blob = compress_payload(payload)
 
         with self._write_tx():
             already_exists = (
@@ -2711,6 +2924,9 @@ class CatalogStore:
             "media_videos",
             "media_reviews",
             "media_alternative_titles",
+            "media_lists",
+            "media_translations",
+            "media_images",
         ):
             rc = self.connection.execute(
                 f"DELETE FROM {table} WHERE media_type = ? AND tmdb_id = ?", key
@@ -2736,11 +2952,22 @@ class CatalogStore:
             payload.get("similar"), "similar", key, max_items=edge_cap
         )
         self._store_watch_providers(payload.get("watch/providers"), key)
-        if not compact:
-            self._store_videos(payload.get("videos"), key)
-            self._store_reviews(payload.get("reviews"), key)
-            self._store_alternative_titles(payload.get("alternative_titles"), key)
-        return {"media_edges": edges_added} if edges_added else {}
+        self._store_videos(payload.get("videos"), key)
+        self._store_reviews(payload.get("reviews"), key)
+        self._store_alternative_titles(payload.get("alternative_titles"), key)
+        lists_added = self._store_lists(payload.get("lists"), key)
+        translations_added = self._store_translations(payload.get("translations"), key)
+        images_added = self._store_images(payload.get("images"), key)
+        deltas: dict[str, int] = {}
+        if edges_added:
+            deltas["media_edges"] = edges_added
+        if lists_added:
+            deltas["media_lists"] = lists_added
+        if translations_added:
+            deltas["media_translations"] = translations_added
+        if images_added:
+            deltas["media_images"] = images_added
+        return deltas
 
     def _store_edges(
         self,
@@ -2925,6 +3152,548 @@ class CatalogStore:
                 (*key, region, title.strip(), title_type),
             )
 
+    def _store_lists(self, response: object, key: tuple[str, int]) -> int:
+        if not isinstance(response, dict) or not isinstance(response.get("results"), list):
+            return 0
+        added = 0
+        for item in response["results"]:
+            if not isinstance(item, dict):
+                continue
+            raw_id = item.get("id")
+            if raw_id is None or isinstance(raw_id, bool):
+                continue
+            list_id = str(raw_id).strip()
+            name = item.get("name")
+            if not list_id or not isinstance(name, str) or not name.strip():
+                continue
+            desc = item.get("description") if isinstance(item.get("description"), str) else None
+            fav_cnt = item.get("favorite_count")
+            fav_cnt = int(fav_cnt) if isinstance(fav_cnt, int) and not isinstance(fav_cnt, bool) else None
+            item_cnt = item.get("item_count")
+            item_cnt = int(item_cnt) if isinstance(item_cnt, int) and not isinstance(item_cnt, bool) else None
+            lang = item.get("iso_639_1") if isinstance(item.get("iso_639_1"), str) else None
+            self.connection.execute(
+                """
+                INSERT INTO tmdb_lists (list_id, name, description, favorite_count, item_count, iso_639_1)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(list_id) DO UPDATE SET
+                    name = excluded.name,
+                    description = COALESCE(excluded.description, tmdb_lists.description),
+                    favorite_count = COALESCE(excluded.favorite_count, tmdb_lists.favorite_count),
+                    item_count = COALESCE(excluded.item_count, tmdb_lists.item_count),
+                    iso_639_1 = COALESCE(excluded.iso_639_1, tmdb_lists.iso_639_1)
+                """,
+                (list_id, name.strip()[:300], desc[:1000] if desc else None, fav_cnt, item_cnt, lang),
+            )
+            added += self.connection.execute(
+                """
+                INSERT OR IGNORE INTO media_lists (media_type, tmdb_id, list_id)
+                VALUES (?, ?, ?)
+                """,
+                (*key, list_id),
+            ).rowcount
+        return added
+
+    def _store_translations(self, response: object, key: tuple[str, int]) -> int:
+        if not isinstance(response, dict) or not isinstance(response.get("translations"), list):
+            return 0
+        added = 0
+        for entry in response["translations"][:80]:
+            if not isinstance(entry, dict):
+                continue
+            iso_639 = entry.get("iso_639_1")
+            if not isinstance(iso_639, str) or not iso_639.strip():
+                continue
+            iso_3166 = entry.get("iso_3166_1") if isinstance(entry.get("iso_3166_1"), str) else ""
+            eng_name = entry.get("english_name") if isinstance(entry.get("english_name"), str) else None
+            data = entry.get("data") if isinstance(entry.get("data"), dict) else {}
+            t_title = data.get("title") or data.get("name")
+            t_title = t_title.strip()[:400] if isinstance(t_title, str) and t_title.strip() else None
+            t_overview = data.get("overview")
+            t_overview = t_overview.strip()[:4000] if isinstance(t_overview, str) and t_overview.strip() else None
+            t_tagline = data.get("tagline")
+            t_tagline = t_tagline.strip()[:500] if isinstance(t_tagline, str) and t_tagline.strip() else None
+            if not t_title and not t_overview:
+                continue
+            added += self.connection.execute(
+                """
+                INSERT OR REPLACE INTO media_translations (
+                    media_type, tmdb_id, iso_639_1, iso_3166_1, english_name,
+                    title, overview, tagline
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (*key, iso_639.strip().lower(), iso_3166.strip().upper(), eng_name, t_title, t_overview, t_tagline),
+            ).rowcount
+        return added
+
+    def _store_images(self, response: object, key: tuple[str, int]) -> int:
+        if not isinstance(response, dict):
+            return 0
+        added = 0
+        for bucket, img_type, cap in (("posters", "poster", 25), ("backdrops", "backdrop", 20), ("logos", "logo", 15)):
+            entries = response.get(bucket)
+            if not isinstance(entries, list):
+                continue
+            for img in entries[:cap]:
+                if not isinstance(img, dict):
+                    continue
+                fpath = img.get("file_path")
+                if not isinstance(fpath, str) or not fpath.strip():
+                    continue
+                lang = img.get("iso_639_1") if isinstance(img.get("iso_639_1"), str) else None
+                width = img.get("width") if isinstance(img.get("width"), int) and not isinstance(img.get("width"), bool) else None
+                height = img.get("height") if isinstance(img.get("height"), int) and not isinstance(img.get("height"), bool) else None
+                vavg = img.get("vote_average") if isinstance(img.get("vote_average"), (int, float)) and not isinstance(img.get("vote_average"), bool) else None
+                vcnt = img.get("vote_count") if isinstance(img.get("vote_count"), int) and not isinstance(img.get("vote_count"), bool) else None
+                added += self.connection.execute(
+                    """
+                    INSERT OR IGNORE INTO media_images (
+                        media_type, tmdb_id, image_type, file_path,
+                        iso_639_1, width, height, vote_average, vote_count
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (*key, img_type, fpath.strip(), lang, width, height, vavg, vcnt),
+                ).rowcount
+        return added
+
+    def append_deep_pages_data(
+        self,
+        key: tuple[str, int],
+        *,
+        lists_responses: list[dict[str, Any]] | None = None,
+        reviews_responses: list[dict[str, Any]] | None = None,
+        recommendations_responses: list[dict[str, Any]] | None = None,
+    ) -> dict[str, int]:
+        """Append page 2+ lists, reviews, and recommendations without overwriting page 1."""
+        deltas: dict[str, int] = {}
+        with self._write_tx():
+            if lists_responses:
+                added_lists = 0
+                for resp in lists_responses:
+                    added_lists += self._store_lists(resp, key)
+                if added_lists:
+                    deltas["media_lists"] = added_lists
+            if reviews_responses:
+                for resp in reviews_responses:
+                    self._store_reviews(resp, key)
+            if recommendations_responses:
+                # Offset rank_order by existing recommendations count
+                base_rank = int(
+                    self.connection.execute(
+                        "SELECT COALESCE(MAX(rank_order), -1) + 1 FROM media_edges WHERE source_type = ? AND source_id = ? AND edge_kind = 'recommendation'",
+                        key,
+                    ).fetchone()[0]
+                )
+                added_edges = 0
+                for resp in recommendations_responses:
+                    if not isinstance(resp, dict) or not isinstance(resp.get("results"), list):
+                        continue
+                    source_type, source_id = key
+                    for item in resp["results"]:
+                        if not isinstance(item, dict):
+                            continue
+                        target_id = item.get("id")
+                        if isinstance(target_id, bool) or not isinstance(target_id, int) or target_id <= 0:
+                            continue
+                        raw_mt = item.get("media_type")
+                        target_type = raw_mt if raw_mt in ("movie", "tv") else source_type
+                        target_title = item.get("title") or item.get("name")
+                        pop = item.get("popularity")
+                        vavg = item.get("vote_average")
+                        rc = self.connection.execute(
+                            """
+                            INSERT OR IGNORE INTO media_edges (
+                                source_type, source_id, edge_kind, target_type, target_id,
+                                rank_order, target_title, target_popularity, target_vote_average
+                            ) VALUES (?, ?, 'recommendation', ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                source_type,
+                                source_id,
+                                target_type,
+                                target_id,
+                                base_rank,
+                                target_title if isinstance(target_title, str) else None,
+                                pop if isinstance(pop, (int, float)) and not isinstance(pop, bool) else None,
+                                vavg if isinstance(vavg, (int, float)) and not isinstance(vavg, bool) else None,
+                            ),
+                        ).rowcount
+                        if rc:
+                            base_rank += 1
+                            added_edges += rc
+                if added_edges:
+                    deltas["media_edges"] = added_edges
+            self._bump_table_counts(deltas)
+        return deltas
+
+    def mark_enrichment_progress(
+        self,
+        stage: str,
+        entity_type: str,
+        entity_id: str | int,
+        status: str,
+        *,
+        pages_fetched: int = 1,
+        total_pages: int = 1,
+        error: str | None = None,
+    ) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._write_tx():
+            self.connection.execute(
+                """
+                INSERT INTO enrichment_progress_state (
+                    stage, entity_type, entity_id, status, pages_fetched, total_pages, error, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(stage, entity_type, entity_id) DO UPDATE SET
+                    status = excluded.status,
+                    pages_fetched = excluded.pages_fetched,
+                    total_pages = excluded.total_pages,
+                    error = excluded.error,
+                    updated_at = excluded.updated_at
+                """,
+                (stage, entity_type, str(entity_id), status, int(pages_fetched), int(total_pages), error, now),
+            )
+
+    def store_person_details(self, payload: dict[str, Any]) -> None:
+        pid = payload.get("id")
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+            raise ValueError("TMDB person payload missing valid integer id")
+        name = payload.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"TMDB person {pid} has no name")
+        now = datetime.now(timezone.utc).isoformat()
+        pop = payload.get("popularity")
+        pop_val = float(pop) if isinstance(pop, (int, float)) and not isinstance(pop, bool) else None
+        gender = payload.get("gender")
+        gender_val = int(gender) if isinstance(gender, int) and not isinstance(gender, bool) else None
+        with self._write_tx():
+            self.connection.execute(
+                """
+                INSERT INTO people (
+                    id, name, known_for_department, gender, popularity, profile_path,
+                    biography, birthday, deathday, place_of_birth, imdb_id, homepage, details_fetched_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    known_for_department = COALESCE(excluded.known_for_department, people.known_for_department),
+                    gender = COALESCE(excluded.gender, people.gender),
+                    popularity = COALESCE(excluded.popularity, people.popularity),
+                    profile_path = COALESCE(excluded.profile_path, people.profile_path),
+                    biography = excluded.biography,
+                    birthday = excluded.birthday,
+                    deathday = excluded.deathday,
+                    place_of_birth = excluded.place_of_birth,
+                    imdb_id = excluded.imdb_id,
+                    homepage = excluded.homepage,
+                    details_fetched_at = excluded.details_fetched_at
+                """,
+                (
+                    pid,
+                    name.strip(),
+                    payload.get("known_for_department") if isinstance(payload.get("known_for_department"), str) else None,
+                    gender_val,
+                    pop_val,
+                    payload.get("profile_path") if isinstance(payload.get("profile_path"), str) else None,
+                    payload.get("biography").strip()[:8000] if isinstance(payload.get("biography"), str) and payload.get("biography").strip() else None,
+                    payload.get("birthday") if isinstance(payload.get("birthday"), str) and payload.get("birthday") else None,
+                    payload.get("deathday") if isinstance(payload.get("deathday"), str) and payload.get("deathday") else None,
+                    payload.get("place_of_birth") if isinstance(payload.get("place_of_birth"), str) and payload.get("place_of_birth") else None,
+                    payload.get("imdb_id") if isinstance(payload.get("imdb_id"), str) and payload.get("imdb_id") else None,
+                    payload.get("homepage") if isinstance(payload.get("homepage"), str) and payload.get("homepage") else None,
+                    now,
+                ),
+            )
+
+    def store_collection_details(self, payload: dict[str, Any]) -> None:
+        cid = payload.get("id")
+        if isinstance(cid, bool) or not isinstance(cid, int) or cid <= 0:
+            raise ValueError("TMDB collection payload missing valid integer id")
+        name = payload.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"TMDB collection {cid} has no name")
+        now = datetime.now(timezone.utc).isoformat()
+        parts = payload.get("parts") if isinstance(payload.get("parts"), list) else []
+        compact_parts = [
+            {
+                "id": p.get("id"),
+                "title": p.get("title") or p.get("name"),
+                "release_date": p.get("release_date"),
+                "vote_average": p.get("vote_average"),
+            }
+            for p in parts
+            if isinstance(p, dict) and isinstance(p.get("id"), int)
+        ]
+        with self._write_tx():
+            self.connection.execute(
+                """
+                INSERT INTO collections (
+                    id, name, poster_path, backdrop_path, overview, parts_json, details_fetched_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    poster_path = COALESCE(excluded.poster_path, collections.poster_path),
+                    backdrop_path = COALESCE(excluded.backdrop_path, collections.backdrop_path),
+                    overview = excluded.overview,
+                    parts_json = excluded.parts_json,
+                    details_fetched_at = excluded.details_fetched_at
+                """,
+                (
+                    cid,
+                    name.strip(),
+                    payload.get("poster_path") if isinstance(payload.get("poster_path"), str) else None,
+                    payload.get("backdrop_path") if isinstance(payload.get("backdrop_path"), str) else None,
+                    payload.get("overview").strip()[:4000] if isinstance(payload.get("overview"), str) and payload.get("overview").strip() else None,
+                    json.dumps(compact_parts, ensure_ascii=False, separators=(",", ":")),
+                    now,
+                ),
+            )
+
+    def store_tv_season_details(self, tmdb_id: int, payload: dict[str, Any]) -> int:
+        snum = payload.get("season_number")
+        if isinstance(snum, bool) or not isinstance(snum, int) or snum < 0:
+            raise ValueError(f"TV {tmdb_id} season payload missing valid season_number")
+        episodes = payload.get("episodes") if isinstance(payload.get("episodes"), list) else []
+        now = datetime.now(timezone.utc).isoformat()
+        vavg = payload.get("vote_average")
+        vavg_val = float(vavg) if isinstance(vavg, (int, float)) and not isinstance(vavg, bool) else None
+        ep_count = len(episodes)
+        ep_added = 0
+        with self._write_tx():
+            self.connection.execute(
+                """
+                INSERT OR REPLACE INTO tv_seasons (
+                    tmdb_id, season_number, name, overview, air_date,
+                    episode_count, vote_average, poster_path, fetched_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    tmdb_id,
+                    snum,
+                    payload.get("name") if isinstance(payload.get("name"), str) else None,
+                    payload.get("overview").strip()[:3000] if isinstance(payload.get("overview"), str) and payload.get("overview").strip() else None,
+                    payload.get("air_date") if isinstance(payload.get("air_date"), str) else None,
+                    ep_count,
+                    vavg_val,
+                    payload.get("poster_path") if isinstance(payload.get("poster_path"), str) else None,
+                    now,
+                ),
+            )
+            for ep in episodes:
+                if not isinstance(ep, dict):
+                    continue
+                enum = ep.get("episode_number")
+                if isinstance(enum, bool) or not isinstance(enum, int) or enum < 0:
+                    continue
+                rt = ep.get("runtime")
+                rt_val = int(rt) if isinstance(rt, int) and not isinstance(rt, bool) and rt >= 0 else None
+                eva = ep.get("vote_average")
+                eva_val = float(eva) if isinstance(eva, (int, float)) and not isinstance(eva, bool) else None
+                evc = ep.get("vote_count")
+                evc_val = int(evc) if isinstance(evc, int) and not isinstance(evc, bool) and evc >= 0 else None
+                guests = ep.get("guest_stars") if isinstance(ep.get("guest_stars"), list) else []
+                guest_slim = [
+                    {"id": g.get("id"), "name": g.get("name"), "character": g.get("character")}
+                    for g in guests[:12]
+                    if isinstance(g, dict) and isinstance(g.get("id"), int)
+                ]
+                ep_added += self.connection.execute(
+                    """
+                    INSERT OR REPLACE INTO tv_episodes (
+                        tmdb_id, season_number, episode_number, name, overview,
+                        air_date, runtime, vote_average, vote_count, still_path, guest_stars_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        tmdb_id,
+                        snum,
+                        enum,
+                        ep.get("name") if isinstance(ep.get("name"), str) else None,
+                        ep.get("overview").strip()[:2000] if isinstance(ep.get("overview"), str) and ep.get("overview").strip() else None,
+                        ep.get("air_date") if isinstance(ep.get("air_date"), str) else None,
+                        rt_val,
+                        eva_val,
+                        evc_val,
+                        ep.get("still_path") if isinstance(ep.get("still_path"), str) else None,
+                        json.dumps(guest_slim, ensure_ascii=False, separators=(",", ":")) if guest_slim else None,
+                    ),
+                ).rowcount
+        return ep_added
+
+    def upsert_imdb_ratings_batch(self, rows: list[tuple[str, float, int, str]]) -> int:
+        if not rows:
+            return 0
+        with self._write_tx():
+            self.connection.executemany(
+                """
+                INSERT INTO imdb_ratings (imdb_id, average_rating, num_votes, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(imdb_id) DO UPDATE SET
+                    average_rating = excluded.average_rating,
+                    num_votes = excluded.num_votes,
+                    updated_at = excluded.updated_at
+                """,
+                rows,
+            )
+        return len(rows)
+
+    def upsert_wikidata_metadata_batch(self, rows: list[tuple[Any, ...]]) -> int:
+        if not rows:
+            return 0
+        with self._write_tx():
+            self.connection.executemany(
+                """
+                INSERT INTO wikidata_metadata (
+                    wikidata_id, awards_json, nominations_json, movements_json,
+                    based_on_json, rotten_tomatoes_id, metacritic_id, letterboxd_id,
+                    award_count, fetched_at, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(wikidata_id) DO UPDATE SET
+                    awards_json = excluded.awards_json,
+                    nominations_json = excluded.nominations_json,
+                    movements_json = excluded.movements_json,
+                    based_on_json = excluded.based_on_json,
+                    rotten_tomatoes_id = excluded.rotten_tomatoes_id,
+                    metacritic_id = excluded.metacritic_id,
+                    letterboxd_id = excluded.letterboxd_id,
+                    award_count = excluded.award_count,
+                    fetched_at = excluded.fetched_at,
+                    status = excluded.status
+                """,
+                rows,
+            )
+        return len(rows)
+
+    def upsert_popularity_momentum_batch(self, rows: list[tuple[Any, ...]]) -> int:
+        if not rows:
+            return 0
+        with self._write_tx():
+            self.connection.executemany(
+                """
+                INSERT INTO media_popularity_momentum (
+                    media_type, tmdb_id, latest_date, latest_popularity,
+                    prev_popularity, delta_1d, delta_7d, velocity_ratio, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(media_type, tmdb_id) DO UPDATE SET
+                    latest_date = excluded.latest_date,
+                    latest_popularity = excluded.latest_popularity,
+                    prev_popularity = excluded.prev_popularity,
+                    delta_1d = excluded.delta_1d,
+                    delta_7d = excluded.delta_7d,
+                    velocity_ratio = excluded.velocity_ratio,
+                    updated_at = excluded.updated_at
+                """,
+                rows,
+            )
+        return len(rows)
+
+    def get_mining_overview(self) -> dict[str, Any]:
+        """Return fast coverage counts for every deep-mining & enrichment stage."""
+        cached_counts = {
+            row[0]: int(row[1])
+            for row in self.connection.execute(
+                "SELECT table_name, row_count FROM table_row_counts"
+            ).fetchall()
+        }
+        catalog_total = cached_counts.get("media_catalog") or int(
+            self.connection.execute("SELECT COUNT(*) FROM media_catalog").fetchone()[0]
+        )
+        raw_total = int(
+            self.connection.execute("SELECT COUNT(*) FROM media_raw_payloads").fetchone()[0]
+        )
+        lists_links = int(
+            self.connection.execute("SELECT COUNT(*) FROM media_lists").fetchone()[0]
+        )
+        unique_lists = int(
+            self.connection.execute("SELECT COUNT(*) FROM tmdb_lists").fetchone()[0]
+        )
+        translations_total = int(
+            self.connection.execute("SELECT COUNT(*) FROM media_translations").fetchone()[0]
+        )
+        images_total = int(
+            self.connection.execute("SELECT COUNT(*) FROM media_images").fetchone()[0]
+        )
+        imdb_total = int(
+            self.connection.execute("SELECT COUNT(*) FROM imdb_ratings").fetchone()[0]
+        )
+        wikidata_total = int(
+            self.connection.execute("SELECT COUNT(*) FROM wikidata_metadata").fetchone()[0]
+        )
+        collections_total = int(
+            self.connection.execute("SELECT COUNT(*) FROM collections").fetchone()[0]
+        )
+        collections_enriched = int(
+            self.connection.execute(
+                "SELECT COUNT(*) FROM collections WHERE details_fetched_at IS NOT NULL"
+            ).fetchone()[0]
+        )
+        people_total = cached_counts.get("people") or int(
+            self.connection.execute("SELECT COUNT(*) FROM people").fetchone()[0]
+        )
+        people_enriched = int(
+            self.connection.execute(
+                "SELECT COUNT(*) FROM enrichment_progress_state WHERE stage = 'person_details' AND status = 'fetched'"
+            ).fetchone()[0]
+        )
+        tv_seasons_total = int(
+            self.connection.execute("SELECT COUNT(*) FROM tv_seasons").fetchone()[0]
+        )
+        tv_episodes_total = int(
+            self.connection.execute("SELECT COUNT(*) FROM tv_episodes").fetchone()[0]
+        )
+        deep_pages_done = int(
+            self.connection.execute(
+                "SELECT COUNT(*) FROM enrichment_progress_state WHERE stage = 'deep_pages' AND status = 'fetched'"
+            ).fetchone()[0]
+        )
+        momentum_total = int(
+            self.connection.execute("SELECT COUNT(*) FROM media_popularity_momentum").fetchone()[0]
+        )
+        latest_momentum_row = self.connection.execute(
+            "SELECT MAX(latest_date) FROM media_popularity_momentum"
+        ).fetchone()
+        return {
+            "catalogTotal": catalog_total,
+            "rawPayloads": {
+                "stored": raw_total,
+                "missing": max(0, catalog_total - raw_total),
+                "percent": round((raw_total / catalog_total) * 100.0, 2) if catalog_total else 0.0,
+            },
+            "normalizedArchives": {
+                "mediaLists": lists_links,
+                "uniqueLists": unique_lists,
+                "translations": translations_total,
+                "images": images_total,
+            },
+            "deepPages": {
+                "completedTitles": deep_pages_done,
+            },
+            "imdbRatings": {
+                "stored": imdb_total,
+            },
+            "wikidata": {
+                "stored": wikidata_total,
+            },
+            "collections": {
+                "enriched": collections_enriched,
+                "total": collections_total,
+                "percent": round((collections_enriched / collections_total) * 100.0, 2)
+                if collections_total
+                else 0.0,
+            },
+            "people": {
+                "enriched": people_enriched,
+                "total": people_total,
+            },
+            "tvSeasons": {
+                "seasons": tv_seasons_total,
+                "episodes": tv_episodes_total,
+            },
+            "popularityMomentum": {
+                "tracked": momentum_total,
+                "latestDate": latest_momentum_row[0] if latest_momentum_row else None,
+            },
+        }
+
     def _store_named_links(
         self,
         items: object,
@@ -3079,8 +3848,8 @@ class CatalogStore:
                     (*key, cid, person_id, idx),
                 ).rowcount
 
-        cast_cap = 10 if compact else 60
-        crew_cap = 20 if compact else 60
+        cast_cap = 40 if compact else 100
+        crew_cap = 30 if compact else 80
 
         if isinstance(aggregate_credits, dict) and (
             isinstance(aggregate_credits.get("cast"), list)
@@ -3716,15 +4485,20 @@ def inspect_catalog_integrity(
     user_id: str = "local",
     ingestion_running: bool = False,
     deep_check: bool = False,
+    progress_cb: Callable[[int, int, str], None] | None = None,
 ) -> dict[str, Any]:
     """Run read-only SQLite + schema + ingestion consistency checks."""
     if deep_check:
+        if progress_cb:
+            progress_cb(5, 6, "Running SQLite B-tree check (PRAGMA quick_check)…")
         try:
             quick_row = connection.execute("PRAGMA quick_check(1)").fetchone()
             quick_ok = bool(quick_row and str(quick_row[0]).lower() == "ok")
         except sqlite3.Error:
             quick_ok = False
 
+        if progress_cb:
+            progress_cb(6, 6, "Verifying foreign key integrity across tables…")
         try:
             fk_violations = len(connection.execute("PRAGMA foreign_key_check").fetchall())
         except sqlite3.Error:

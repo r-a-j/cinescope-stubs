@@ -505,6 +505,79 @@ class DashboardServerTests(unittest.TestCase):
         self.assertEqual(prog["combined"]["enriched"], 2)
         self.assertEqual(prog["combined"]["percent"], 100.0)
 
+    def test_backfill_raw_payloads_endpoint_accepts_mode(self) -> None:
+        from unittest.mock import patch
+
+        store = CatalogStore(self.database_path)
+        try:
+            store.store_movie(
+                {
+                    "id": 950,
+                    "title": "Legacy Movie",
+                    "overview": "",
+                    "vote_count": 0,
+                    "vote_average": 0.0,
+                    "popularity": 1.0,
+                    "status": "Released",
+                    "adult": False,
+                    "video": False,
+                }
+            )
+            store.connection.execute(
+                "DELETE FROM media_raw_payloads WHERE media_type = 'movie' AND tmdb_id = 950"
+            )
+            store.connection.commit()
+        finally:
+            store.close()
+
+        def fake_fetch_movie(_self, tmdb_id: int, _language: str = "en-US") -> dict:
+            return {
+                "id": tmdb_id,
+                "title": "Legacy Movie",
+                "overview": "",
+                "vote_count": 0,
+                "vote_average": 0.0,
+                "popularity": 1.0,
+                "status": "Released",
+                "adult": False,
+                "video": False,
+            }
+
+        with (
+            patch.dict("os.environ", {"TMDB_ACCESS_TOKEN": "test-token"}),
+            patch("recommender_clustering.tmdb_ingest.TmdbClient.fetch_movie", fake_fetch_movie),
+        ):
+            req = Request(
+                f"{self.base_url}/api/ingestion/start",
+                data=json.dumps(
+                    {
+                        "mode": "backfill_raw_payloads",
+                        "mediaType": "all",
+                        "all": True,
+                        "includeExisting": False,
+                        "requestsPerSecond": 20,
+                        "stopOnError": False,
+                    }
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urlopen(req, timeout=3) as response:
+                self.assertEqual(response.status, 202)
+                body = json.loads(response.read().decode("utf-8"))
+                self.assertEqual(body["mode"], "backfill_raw_payloads")
+
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                snap = self.server.ingestion_snapshot()
+                if snap["status"] not in {"running", "stopping"}:
+                    break
+                time.sleep(0.05)
+
+        snap = self.server.ingestion_snapshot()
+        self.assertEqual(snap["status"], "completed")
+        self.assertEqual(snap["stored"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

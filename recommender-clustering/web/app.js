@@ -72,10 +72,12 @@ const CHANGE_CATEGORIES = {
     ]
   },
   recovery: {
-    description: 'Inspect retryable failed TMDB requests and unhydrated CineScope user library titles (pending, failed, or 404 on TMDB).',
+    description:
+      'Inspect retryable failed TMDB requests, unhydrated CineScope user library titles, and policy-filtered rejections (excluded from catalog & data science).',
     categories: [
       { id: 'failed_records', label: 'Failed (retryable)' },
-      { id: 'missing_library', label: 'Unhydrated user library' }
+      { id: 'missing_library', label: 'Unhydrated user library' },
+      { id: 'rejected_records', label: 'Rejected (Policy Filtered)' }
     ]
   }
 };
@@ -126,7 +128,9 @@ const elements = {
   hydrateLibraryBtn: document.querySelector('#hydrate-library-btn'),
   clearBackupBtn: document.querySelector('#clear-backup-btn'),
   userStatsStrip: document.querySelector('#user-stats-strip'),
+  userDnaSection: document.querySelector('#user-dna-section'),
   tasteIslandsGrid: document.querySelector('#taste-islands-grid'),
+  userExtrasDrawer: document.querySelector('#user-extras-drawer'),
   userExtrasBody: document.querySelector('#user-extras-body'),
   // Cluster Galaxy
   clusterMetaBadge: document.querySelector('#cluster-meta-badge'),
@@ -149,6 +153,7 @@ const elements = {
   clusterStageNote: document.querySelector('#cluster-stage-note'),
   // Recommender Lab
   recMediaFilter: document.querySelector('#rec-media-filter'),
+  recAvailabilityFilter: document.querySelector('#rec-availability-filter'),
   recScenarioTabs: document.querySelector('#rec-scenario-tabs'),
   recVibeControls: document.querySelector('#rec-vibe-controls'),
   vibeQueryInput: document.querySelector('#vibe-query-input'),
@@ -170,6 +175,12 @@ const elements = {
   rpsSelect: document.querySelector('#rps-select'),
   errorPolicySelect: document.querySelector('#error-policy-select'),
   exportsHubGrid: document.querySelector('#exports-hub-grid'),
+  miningHubGrid: document.querySelector('#mining-hub-grid'),
+  refreshMiningHubBtn: document.querySelector('#refresh-mining-hub-btn'),
+  exportsSyncProgress: document.querySelector('#exports-sync-progress'),
+  exportsSyncPhaseLabel: document.querySelector('#exports-sync-phase-label'),
+  exportsSyncPercent: document.querySelector('#exports-sync-percent'),
+  exportsSyncBar: document.querySelector('#exports-sync-bar'),
   syncAllExportsBtn: document.querySelector('#sync-all-exports-btn'),
   progressBar: document.querySelector('#catalog-progress-bar'),
   ingestionActivity: document.querySelector('#ingestion-activity'),
@@ -177,6 +188,16 @@ const elements = {
   ingestionActivityDetail: document.querySelector('#ingestion-activity-detail'),
   bannerStopBtn: document.querySelector('#banner-stop-btn'),
   integritySummary: document.querySelector('#integrity-summary'),
+  healProgressWrap: document.querySelector('#heal-progress-wrap'),
+  healProgressLabel: document.querySelector('#heal-progress-label'),
+  healProgressPercent: document.querySelector('#heal-progress-percent'),
+  healProgressBar: document.querySelector('#heal-progress-bar'),
+  healConfirmDialog: document.querySelector('#heal-confirm-dialog'),
+  closeHealConfirm: document.querySelector('#close-heal-confirm'),
+  cancelHealBtn: document.querySelector('#cancel-heal-btn'),
+  confirmHealBtn: document.querySelector('#confirm-heal-btn'),
+  healEstimateTime: document.querySelector('#heal-estimate-time'),
+  healEstimateNote: document.querySelector('#heal-estimate-note'),
   retryFailedBtn: document.querySelector('#retry-failed-btn'),
   inspectMissedBtn: document.querySelector('#inspect-missed-btn'),
   healDbBtn: document.querySelector('#heal-db-btn'),
@@ -506,6 +527,7 @@ async function loadOverview(silent = false, force = false) {
     elements.databaseSubtitle.textContent = `SQLite · ${formatNumber(catalog.interactionEvents)} taste events`;
   }
   const totalTitles = catalog.totalTitles !== undefined ? catalog.totalTitles : catalog.movies;
+  state.totalCatalogTitles = Number(totalTitles) || 0;
   setMetricText(elements.metricMovies, formatNumber(totalTitles));
   if (elements.metricMoviesFoot) {
     if (catalog.tvSeries !== undefined && catalog.tvSeries > 0) {
@@ -619,7 +641,21 @@ function updateActiveProgressTracks(run) {
   const targetType = (run && run.targetMediaType) || liveType;
 
   const activeMap = [
-    [elements.progressTrackCombined, running && (targetType === 'all' || mode === 'retry_failed')],
+    [
+      elements.progressTrackCombined,
+      running &&
+        (targetType === 'all' ||
+          mode === 'retry_failed' ||
+          mode === 'backfill_raw_payloads' ||
+          mode === 'reindex_raw_payloads' ||
+          mode === 'deep_pages' ||
+          mode === 'sync_imdb' ||
+          mode === 'mine_wikidata' ||
+          mode === 'mine_collections' ||
+          mode === 'mine_people' ||
+          mode === 'mine_tv_seasons' ||
+          mode === 'compute_momentum')
+    ],
     [elements.progressTrackMovies, running && mode === 'export' && liveType === 'movie'],
     [elements.progressTrackTv, running && mode === 'export' && liveType === 'tv'],
     [elements.progressTrackLibrary, running && mode === 'hydrate_library']
@@ -1247,22 +1283,29 @@ async function loadUserProfile(showSkeleton = true) {
       'Upload a CineScope backup (.json) to build a taste profile and enable personalized recommendations.';
     elements.hydrateLibraryBtn.hidden = true;
     elements.hydrateLibraryBtn.disabled = true;
-    if (elements.clearBackupBtn) elements.clearBackupBtn.hidden = true;
+    if (elements.clearBackupBtn) {
+      elements.clearBackupBtn.hidden = true;
+      elements.clearBackupBtn.disabled = true;
+    }
+    elements.userStatsStrip.hidden = true;
     elements.userStatsStrip.replaceChildren();
-    elements.tasteIslandsGrid.replaceChildren(
-      node(
-        'div',
-        'empty-inline',
-        'No backup JSON selected. Upload your CineScope backup to analyze your watch history and build taste clusters.'
-      )
-    );
+    if (elements.userDnaSection) elements.userDnaSection.hidden = true;
+    elements.tasteIslandsGrid.replaceChildren();
+    if (elements.userExtrasDrawer) {
+      elements.userExtrasDrawer.hidden = true;
+      elements.userExtrasDrawer.open = false;
+    }
     elements.userExtrasBody.replaceChildren();
     return;
   }
 
+  elements.userStatsStrip.hidden = false;
+  if (elements.userDnaSection) elements.userDnaSection.hidden = false;
+  if (elements.userExtrasDrawer) elements.userExtrasDrawer.hidden = false;
+
   const c = profile.counts || {};
   const missingHydration = c.libraryMissingHydration || 0;
-  elements.userProfileBadge.textContent = `ACTIVE · ${profile.region} · 18+ FILTERED`;
+  elements.userProfileBadge.textContent = `ACTIVE · ${profile.region} · POLICY FILTERED`;
   elements.userProfileBadge.className = 'status-badge completed';
 
   const fileTag = state.uploadedBackupName ? ` (${state.uploadedBackupName})` : '';
@@ -1403,10 +1446,10 @@ async function handleBackupUpload(file) {
     state.hasActiveBackup = true;
     state.uploadedBackupName = result.filename || file.name;
     const missing = result.hydration?.totalMissing || 0;
-    const adultDropped = result.adultFilteredCount || 0;
-    const adultNote = adultDropped > 0 ? ` (${adultDropped} explicit 18+ items excluded)` : '';
+    const policyDropped = result.adultFilteredCount || 0;
+    const policyNote = policyDropped > 0 ? ` (${policyDropped} policy-filtered items excluded)` : '';
     showNotice(
-      `Imported ${state.uploadedBackupName}: ${formatNumber(result.totalLibraryTitles)} titles (${result.moviesCount} movies, ${result.tvCount} TV), ${result.favoritePeopleCount} favorite people, ${result.savedUniversesCount + result.savedFranchisesCount} universes/franchises${adultNote}. ${missing > 0 ? `${missing} titles ready for TMDB hydration.` : 'All titles already enriched!'}`
+      `Imported ${state.uploadedBackupName}: ${formatNumber(result.totalLibraryTitles)} titles (${result.moviesCount} movies, ${result.tvCount} TV), ${result.favoritePeopleCount} favorite people, ${result.savedUniversesCount + result.savedFranchisesCount} universes/franchises${policyNote}. ${missing > 0 ? `${missing} titles ready for TMDB hydration.` : 'All titles already enriched!'}`
     );
     await refreshDashboard(true);
   } catch (error) {
@@ -2568,6 +2611,7 @@ async function loadRecommenderView(force = false) {
   }
   const mode = state.recMode;
   const mediaFilter = elements.recMediaFilter?.value || 'all';
+  const availability = elements.recAvailabilityFilter?.value || 'any';
 
   if (mode === 'similar') {
     if (!state.selectedKey) {
@@ -2586,6 +2630,7 @@ async function loadRecommenderView(force = false) {
       mediaType: state.selectedKey.mediaType,
       tmdbId: String(state.selectedKey.tmdbId),
       mediaFilter,
+      availability,
       includeCollection: state.includeCollection ? '1' : '0',
       limit: '12'
     });
@@ -2607,6 +2652,7 @@ async function loadRecommenderView(force = false) {
       const params = new URLSearchParams({
         q,
         mediaFilter,
+        availability,
         limit: '12'
       });
       const payload = await requestJson(`/api/recommendations/vibe?${params}`, {
@@ -2635,6 +2681,7 @@ async function loadRecommenderView(force = false) {
   const params = new URLSearchParams({
     mode,
     mediaType: mediaFilter,
+    availability,
     limit: '16'
   });
   const payload = await requestJson(`/api/recommendations/personal?${params}`, {
@@ -2744,48 +2791,93 @@ async function loadExportsHub() {
     const payload = await requestJson('/api/exports', { silent: true });
     const isRunning = payload.refresh?.status === 'running';
     const activeKind = payload.refresh?.exportKind;
+    const phase = payload.refresh?.phase || 'importing';
     const currentKind = payload.refresh?.currentKind;
     const currentLabel = payload.refresh?.currentLabel;
     const completedCount = payload.refresh?.completedCount || 0;
     const totalCount = payload.refresh?.totalCount || 7;
     if (elements.syncAllExportsBtn) {
       elements.syncAllExportsBtn.disabled = isRunning || state.ingestionRunning;
+      const stepNum = Math.min(totalCount, completedCount + 1);
       elements.syncAllExportsBtn.textContent =
         isRunning && activeKind === 'all_entities'
           ? currentLabel
-            ? `Syncing ${completedCount + 1}/${totalCount}: ${currentLabel}…`
+            ? `${phase === 'preflight' ? 'Downloading' : 'Importing'} ${stepNum}/${totalCount}: ${currentLabel}…`
             : 'Syncing all 7 exports…'
           : 'Sync all 7 daily exports ↻';
     }
+    if (elements.exportsSyncProgress) {
+      elements.exportsSyncProgress.hidden = !isRunning;
+      if (isRunning) {
+        const stepNum = Math.min(totalCount, completedCount + 1);
+        let pct = 0;
+        if (activeKind === 'all_entities') {
+          const base = phase === 'importing' ? 50 : 0;
+          pct = Math.min(99, Math.round(base + (completedCount / totalCount) * 50));
+        } else {
+          pct = phase === 'importing' ? 55 : 20;
+        }
+        if (elements.exportsSyncBar) elements.exportsSyncBar.value = pct;
+        if (elements.exportsSyncPercent) elements.exportsSyncPercent.textContent = `${pct}%`;
+        if (elements.exportsSyncPhaseLabel) {
+          const verb =
+            phase === 'preflight'
+              ? 'Stage 1/2 · Downloading & validating'
+              : activeKind === 'all_entities'
+                ? 'Stage 2/2 · Importing into SQLite'
+                : 'Syncing snapshot';
+          elements.exportsSyncPhaseLabel.textContent = currentLabel
+            ? `${verb} (${stepNum}/${totalCount}): ${currentLabel}…`
+            : `${verb}…`;
+        }
+      }
+    }
     elements.exportsHubGrid.replaceChildren();
-    for (const exp of payload.exports || []) {
-      const card = node('div', 'export-kind-card');
+    const exportsList = payload.exports || [];
+    for (let idx = 0; idx < exportsList.length; idx++) {
+      const exp = exportsList[idx];
+      const thisRunning =
+        isRunning &&
+        (activeKind === exp.exportKind ||
+          (activeKind === 'all_entities' && currentKind === exp.exportKind));
+      const syncedInAll =
+        isRunning && activeKind === 'all_entities' && idx < completedCount;
+      const queuedInAll =
+        isRunning &&
+        activeKind === 'all_entities' &&
+        !thisRunning &&
+        !syncedInAll;
+      const card = node('div', thisRunning ? 'export-kind-card is-syncing' : 'export-kind-card');
       const top = node('div', 'export-kind-top');
       top.append(
         node('strong', '', exp.label),
         node('span', 'export-kind-rows', `${formatNumber(exp.dbRows)} rows`)
       );
-      const meta = node(
-        'div',
-        'export-kind-meta',
-        exp.localFile ? `Snapshot: ${exp.localFile}` : `${exp.prefix}_MM_DD_YYYY.json.gz`
-      );
-      const thisRunning =
-        isRunning &&
-        (activeKind === exp.exportKind ||
-          (activeKind === 'all_entities' && currentKind === exp.exportKind));
-      const queuedInAll =
-        isRunning && activeKind === 'all_entities' && currentKind !== exp.exportKind;
+      const snapLabel = exp.snapshotDate
+        ? `Snapshot: ${exp.snapshotDate}`
+        : exp.localFile
+          ? `Snapshot: ${exp.localFile}`
+          : `${exp.prefix}_MM_DD_YYYY.json.gz`;
+      const meta = node('div', 'export-kind-meta', snapLabel);
+      if (exp.localFile) {
+        meta.title = exp.localFile;
+      }
       const btn = node(
         'button',
         'export-sync-link',
         thisRunning
-          ? 'Syncing snapshot…'
-          : queuedInAll
-            ? 'Queued in batch…'
-            : exp.localFile
-              ? 'Refresh snapshot ↻'
-              : 'Download & sync ↓'
+          ? phase === 'preflight'
+            ? 'Downloading…'
+            : 'Importing…'
+          : syncedInAll
+            ? phase === 'preflight'
+              ? 'Validated ✓'
+              : 'Synced ✓'
+            : queuedInAll
+              ? 'Queued in batch…'
+              : exp.localFile
+                ? 'Refresh snapshot ↻'
+                : 'Download & sync ↓'
       );
       btn.type = 'button';
       btn.disabled = isRunning || state.ingestionRunning;
@@ -2823,6 +2915,131 @@ async function triggerExportKindSync(exportKind, clickedBtn = null) {
   }
 }
 
+const MINING_MODE_LABELS = {
+  backfill_raw_payloads: 'Raw JSON Backfill',
+  reindex_raw_payloads: 'Local Raw JSON Re-Index',
+  deep_pages: 'Deep Pages 2-5 (Lists/Reviews/Recs)',
+  sync_imdb: 'IMDb Public Ratings Sync',
+  mine_wikidata: 'Wikidata Awards & External IDs',
+  mine_collections: 'Collections Metadata Mining',
+  mine_people: 'People Biographies Mining',
+  mine_tv_seasons: 'TV Seasons & Episodes Mining',
+  compute_momentum: 'Daily Popularity Momentum'
+};
+
+async function loadMiningHub(silent = true) {
+  if (!elements.miningHubGrid || !state.phase2ApiAvailable) return;
+  try {
+    const m = await requestJson('/api/mining/overview', { silent });
+    const raw = m.rawPayloads || {};
+    const arch = m.normalizedArchives || {};
+    const dp = m.deepPages || {};
+    const imdb = m.imdbRatings || {};
+    const wd = m.wikidata || {};
+    const col = m.collections || {};
+    const ppl = m.people || {};
+    const tv = m.tvSeasons || {};
+    const mom = m.popularityMomentum || {};
+
+    const cardsSpec = [
+      {
+        preset: 'backfill_raw_payloads',
+        tag: 'TMDB · RESUMABLE',
+        title: 'Raw JSON Archive',
+        stat: `${formatNumber(raw.stored || 0)} / ${formatNumber(m.catalogTotal || 0)} (${raw.percent || 0}%)`,
+        sub: `${formatNumber(raw.missing || 0)} titles missing raw JSON`,
+        btn: raw.missing > 0 ? 'Resume backfill ↗' : 'Refresh all ↗',
+        overridePreset: raw.missing > 0 ? 'backfill_raw_payloads' : 'refresh_all_raw_payloads'
+      },
+      {
+        preset: 'reindex_raw_payloads',
+        tag: 'LOCAL · 0 API CALLS',
+        title: 'Index Raw JSON Archives',
+        stat: `${formatNumber(arch.mediaLists || 0)} list links · ${formatNumber(arch.translations || 0)} translations`,
+        sub: `${formatNumber(arch.images || 0)} images · smart DS & aggregate credits`,
+        btn: 'Run local re-index ↗'
+      },
+      {
+        preset: 'deep_pages',
+        tag: 'TMDB · RESUMABLE',
+        title: 'Deep Pages (2-5)',
+        stat: `${formatNumber(dp.completedTitles || 0)} titles scanned`,
+        sub: `${formatNumber(arch.uniqueLists || 0)} curated lists · extra reviews & recs`,
+        btn: 'Start / Resume ↗'
+      },
+      {
+        preset: 'sync_imdb',
+        tag: 'FREE TSV · OFFLINE JOIN',
+        title: 'IMDb Public Ratings',
+        stat: `${formatNumber(imdb.stored || 0)} IMDb ratings matched`,
+        sub: 'Blends IMDb votes & upgrades ds_eligible',
+        btn: 'Sync IMDb TSV ↗'
+      },
+      {
+        preset: 'mine_wikidata',
+        tag: 'WIKIDATA · 50/REQ',
+        title: 'Wikidata Awards & IDs',
+        stat: `${formatNumber(wd.stored || 0)} Q-IDs enriched`,
+        sub: 'Oscars/awards, movements, RT & Letterboxd IDs',
+        btn: 'Start / Resume ↗'
+      },
+      {
+        preset: 'mine_collections',
+        tag: 'TMDB · ~10K TOTAL',
+        title: 'Collection Details',
+        stat: `${formatNumber(col.enriched || 0)} / ${formatNumber(col.total || 0)} (${col.percent || 0}%)`,
+        sub: 'Full franchise overviews & ordered parts',
+        btn: 'Start / Resume ↗'
+      },
+      {
+        preset: 'mine_tv_seasons',
+        tag: 'TMDB · RESUMABLE',
+        title: 'TV Seasons & Episodes',
+        stat: `${formatNumber(tv.seasons || 0)} seasons · ${formatNumber(tv.episodes || 0)} episodes`,
+        sub: 'Episode ratings, air dates & guest stars',
+        btn: 'Start / Resume ↗'
+      },
+      {
+        preset: 'mine_people',
+        tag: 'TMDB · RESUMABLE',
+        title: 'People Biographies',
+        stat: `${formatNumber(ppl.enriched || 0)} / ${formatNumber(ppl.total || 0)} enriched`,
+        sub: 'Favorites first, then top credited artists',
+        btn: 'Start / Resume ↗'
+      },
+      {
+        preset: 'compute_momentum',
+        tag: 'LOCAL · 0 API CALLS',
+        title: 'Popularity Momentum',
+        stat: `${formatNumber(mom.tracked || 0)} titles tracked`,
+        sub: mom.latestDate ? `Latest diff: ${mom.latestDate}` : 'Diffs local daily export snapshots',
+        btn: 'Compute velocity ↗'
+      }
+    ];
+
+    elements.miningHubGrid.replaceChildren();
+    for (const spec of cardsSpec) {
+      const card = node('div', 'mining-card');
+      const head = node('div', 'mining-card-head');
+      head.append(node('strong', '', spec.title), node('span', 'mining-tag', spec.tag));
+      const stat = node('div', 'mining-stat', spec.stat);
+      const sub = node('small', 'mining-sub', spec.sub);
+      const btn = node('button', 'secondary-button mini-btn mining-start-btn', spec.btn);
+      btn.type = 'button';
+      btn.disabled = state.ingestionRunning || state.exportRefreshRunning;
+      btn.addEventListener('click', () => {
+        const targetPreset = spec.overridePreset || spec.preset;
+        if (elements.batchPreset) elements.batchPreset.value = targetPreset;
+        startBatch();
+      });
+      card.append(head, stat, sub, btn);
+      elements.miningHubGrid.append(card);
+    }
+  } catch {
+    // Keep last rendered state on transient failure
+  }
+}
+
 function renderIngestion(run, statuses, currentRecord, recentErrors) {
   const status = run.status || 'idle';
   elements.ingestionStatus.textContent = status.toUpperCase();
@@ -2856,9 +3073,11 @@ function renderIngestion(run, statuses, currentRecord, recentErrors) {
       ? ' (CineScope User Library)'
       : run.mode === 'retry_failed'
         ? ' (Retrying Failed Records)'
-        : run.strategy === 'popularity'
-          ? ` (${scopeTag} Popularity DESC)`
-          : '';
+        : MINING_MODE_LABELS[run.mode]
+          ? ` (${MINING_MODE_LABELS[run.mode]})`
+          : run.strategy === 'popularity'
+            ? ` (${scopeTag} Popularity DESC)`
+            : '';
   elements.ingestionSummary.textContent =
     status === 'running'
       ? run.target === null
@@ -2925,6 +3144,11 @@ function updateOperationButtons() {
     elements.retryFailedBtn.disabled =
       state.ingestionRunning || state.exportRefreshRunning || state.lastFailedCount === 0;
   }
+  if (elements.miningHubGrid) {
+    for (const btn of elements.miningHubGrid.querySelectorAll('.mining-start-btn')) {
+      btn.disabled = state.ingestionRunning || state.exportRefreshRunning;
+    }
+  }
 }
 
 async function refreshDashboard(force = false) {
@@ -2946,6 +3170,7 @@ async function refreshDashboard(force = false) {
       loadRecommenderView(),
       loadClusters(true),
       loadExportsHub(),
+      loadMiningHub(true),
       loadDiagnostics(true),
       loadRunLogs(true)
     ]);
@@ -2981,39 +3206,107 @@ async function loadDiagnostics(silent = true) {
       );
     }
     elements.integritySummary.textContent = bits.join(' · ');
+    renderHealProgress(d.healStatus);
   } catch {
     // Ignore on pre-restart server process
   }
 }
 
+let healPollTimer = null;
+
+function renderHealProgress(healStatus) {
+  if (!elements.healProgressWrap) return;
+  const isRunning = healStatus && healStatus.status === 'running';
+  elements.healProgressWrap.hidden = !isRunning;
+  if (elements.healDbBtn) {
+    elements.healDbBtn.disabled = isRunning;
+    elements.healDbBtn.textContent = isRunning ? 'Verifying…' : 'Verify & heal DB ✓';
+  }
+  if (!isRunning) return;
+  const pct = healStatus.percent || 0;
+  const stepPrefix = healStatus.step ? `Step ${healStatus.step}/${healStatus.totalSteps || 6} · ` : '';
+  if (elements.healProgressLabel) {
+    elements.healProgressLabel.textContent = `${stepPrefix}${healStatus.label || 'Verifying SQLite catalog…'}`;
+  }
+  if (elements.healProgressPercent) elements.healProgressPercent.textContent = `${pct}%`;
+  if (elements.healProgressBar) elements.healProgressBar.value = pct;
+}
+
+function estimateHealDuration(totalTitles) {
+  if (totalTitles >= 1_000_000) return '~5–10 minutes';
+  if (totalTitles >= 300_000) return '~2–5 minutes';
+  if (totalTitles >= 50_000) return '~30–90 seconds';
+  return '~5–15 seconds';
+}
+
+function openHealConfirmDialog() {
+  if (!elements.healConfirmDialog) {
+    void triggerDatabaseHeal();
+    return;
+  }
+  const count = state.totalCatalogTitles || 0;
+  if (elements.healEstimateTime) {
+    elements.healEstimateTime.textContent = estimateHealDuration(count);
+  }
+  if (elements.healEstimateNote) {
+    elements.healEstimateNote.textContent = count > 0
+      ? `Based on ${formatNumber(count)} enriched titles in SQLite. Runs in the background — you can continue browsing.`
+      : 'Runs in the background — you can continue browsing while it completes.';
+  }
+  elements.healConfirmDialog.showModal();
+}
+
 async function triggerDatabaseHeal() {
   if (!elements.healDbBtn) return;
   elements.healDbBtn.disabled = true;
-  const orig = elements.healDbBtn.textContent;
-  elements.healDbBtn.textContent = 'Verifying…';
+  elements.healDbBtn.textContent = 'Starting…';
   showNotice('');
   try {
-    const res = await requestJson('/api/diagnostics/heal', {
+    const initial = await requestJson('/api/diagnostics/heal', {
       method: 'POST',
-      busyLabel: 'Verifying & healing SQLite catalog integrity…'
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ async: true }),
+      busyLabel: 'Starting SQLite catalog verification…'
     });
-    const h = res.healed || {};
-    const d = res.diagnostics || {};
-    showNotice(
-      `Database verified (${d.sqliteQuickCheckOk ? 'SQLite OK' : 'Warning'}): reset ${h.strandedReset || 0} stranded fetches, healed ${h.backfilledFetchedState || 0} unindexed & ${h.phantomFetchedCleared || 0} phantom states. ${d.failedRetryable || 0} retryable failed records.`
-    );
-    await Promise.all([
-      loadOverview(true, true),
-      loadDiagnostics(true),
-      loadTables(),
-      loadUserProfile(false),
-      loadRunLogs(true)
-    ]);
+    renderHealProgress(initial);
+
+    if (healPollTimer) window.clearTimeout(healPollTimer);
+    const pollHeal = async () => {
+      try {
+        const d = await requestJson('/api/diagnostics', { silent: true });
+        const hs = d.healStatus || {};
+        renderHealProgress(hs);
+        if (hs.status === 'running') {
+          healPollTimer = window.setTimeout(pollHeal, 900);
+          return;
+        }
+        if (hs.status === 'failed') {
+          showNotice(`Integrity check failed: ${hs.error || 'Unknown error'}`);
+          return;
+        }
+        if (hs.status === 'completed' && hs.result) {
+          const h = hs.result.healed || {};
+          const diag = hs.result.diagnostics || d;
+          showNotice(
+            `Database verified (${diag.sqliteQuickCheckOk ? 'SQLite OK' : 'Warning'}): reset ${h.strandedReset || 0} stranded fetches, healed ${h.backfilledFetchedState || 0} unindexed & ${h.phantomFetchedCleared || 0} phantom states. ${diag.failedRetryable || 0} retryable failed records.`
+          );
+          await Promise.all([
+            loadOverview(true, true),
+            loadDiagnostics(true),
+            loadTables(),
+            loadUserProfile(false),
+            loadRunLogs(true)
+          ]);
+        }
+      } catch (err) {
+        showNotice(`Integrity check failed: ${err.message}`);
+      }
+    };
+    healPollTimer = window.setTimeout(pollHeal, 600);
   } catch (err) {
     showNotice(`Integrity check failed: ${err.message}`);
-  } finally {
     elements.healDbBtn.disabled = false;
-    elements.healDbBtn.textContent = orig;
+    elements.healDbBtn.textContent = 'Verify & heal DB ✓';
   }
 }
 
@@ -3063,6 +3356,15 @@ const RUN_TYPE_LABELS = {
   tmdb_enrichment: 'TMDB ENRICHMENT',
   library_hydration: 'LIBRARY HYDRATION',
   retry_failed: 'FAILED RETRY',
+  raw_payload_backfill: 'RAW JSON BACKFILL',
+  local_reindex: 'LOCAL RE-INDEX',
+  deep_pages: 'DEEP PAGES 2-5',
+  imdb_sync: 'IMDB RATINGS',
+  wikidata_mining: 'WIKIDATA AWARDS',
+  collection_mining: 'COLLECTIONS',
+  people_mining: 'PEOPLE BIOS',
+  tv_seasons_mining: 'TV EPISODES',
+  momentum_compute: 'MOMENTUM',
   cinescope_import: 'BACKUP IMPORT',
   clustering: 'CLUSTERING',
   diagnostics: 'DB INTEGRITY'
@@ -3093,7 +3395,16 @@ function summarizeRunMetrics(run) {
   if (
     run.runType === 'tmdb_enrichment' ||
     run.runType === 'library_hydration' ||
-    run.runType === 'retry_failed'
+    run.runType === 'retry_failed' ||
+    run.runType === 'raw_payload_backfill' ||
+    run.runType === 'local_reindex' ||
+    run.runType === 'deep_pages' ||
+    run.runType === 'imdb_sync' ||
+    run.runType === 'wikidata_mining' ||
+    run.runType === 'collection_mining' ||
+    run.runType === 'people_mining' ||
+    run.runType === 'tv_seasons_mining' ||
+    run.runType === 'momentum_compute'
   ) {
     const failBit = m.failed ? ` · failed ${formatNumber(m.failed)}` : '';
     return `Attempted ${formatNumber(m.processed)} · stored ${formatNumber(m.stored)} · 404 ${formatNumber(m.notFound)}${failBit}`;
@@ -3102,8 +3413,8 @@ function summarizeRunMetrics(run) {
     return `${m.healthy ? 'SQLite healthy' : 'Repaired anomalies'} · stranded=${m.strandedReset || 0}, retryable=${m.failedRetryable || 0}`;
   }
   if (run.runType === 'cinescope_import') {
-    const adultBit = m.adultFilteredCount ? ` · ${m.adultFilteredCount} 18+ excluded` : '';
-    return `${formatNumber(m.totalLibraryTitles)} titles (${m.moviesCount || 0}M / ${m.tvCount || 0}TV)${adultBit}`;
+    const policyBit = m.adultFilteredCount ? ` · ${m.adultFilteredCount} policy-filtered` : '';
+    return `${formatNumber(m.totalLibraryTitles)} titles (${m.moviesCount || 0}M / ${m.tvCount || 0}TV)${policyBit}`;
   }
   if (run.runType === 'clustering') {
     return `${formatNumber(m.clusterCount)} clusters over ${formatNumber(m.itemCount)} items${m.silhouetteScore ? ` · sil ${m.silhouetteScore}` : ''}`;
@@ -3391,6 +3702,36 @@ function buildIngestionRequestPayload() {
     };
   }
 
+  if (preset === 'backfill_raw_payloads' || preset === 'refresh_all_raw_payloads') {
+    return {
+      mode: 'backfill_raw_payloads',
+      mediaType: 'all',
+      all: true,
+      includeExisting: preset === 'refresh_all_raw_payloads',
+      requestsPerSecond,
+      stopOnError
+    };
+  }
+
+  if (
+    preset === 'reindex_raw_payloads' ||
+    preset === 'deep_pages' ||
+    preset === 'sync_imdb' ||
+    preset === 'mine_wikidata' ||
+    preset === 'mine_collections' ||
+    preset === 'mine_people' ||
+    preset === 'mine_tv_seasons' ||
+    preset === 'compute_momentum'
+  ) {
+    return {
+      mode: preset,
+      mediaType: 'all',
+      all: true,
+      requestsPerSecond,
+      stopOnError
+    };
+  }
+
   if (preset === 'all_tv') {
     return {
       mediaType: 'tv',
@@ -3460,6 +3801,9 @@ async function stopExtraction() {
     elements.ingestionSummary.textContent =
       'Waiting for the current request to finish safely';
     updateOperationButtons();
+    window.setTimeout(() => {
+      pollLiveStatus();
+    }, 450);
   } catch (error) {
     showNotice(error.message);
     elements.stopBatch.disabled = false;
@@ -3631,6 +3975,17 @@ if (elements.recMediaFilter) {
     renderRecommenderIdle();
   });
 }
+if (elements.recAvailabilityFilter) {
+  elements.recAvailabilityFilter.addEventListener('change', () => {
+    state.recResultsComputed = false;
+    renderRecommenderIdle();
+  });
+}
+if (elements.refreshMiningHubBtn) {
+  elements.refreshMiningHubBtn.addEventListener('click', () => {
+    loadMiningHub(false).catch((err) => showNotice(err.message));
+  });
+}
 if (elements.includeCollectionToggle) {
   elements.includeCollectionToggle.addEventListener('change', () => {
     state.includeCollection = elements.includeCollectionToggle.checked;
@@ -3682,7 +4037,19 @@ if (elements.inspectMissedBtn) {
   elements.inspectMissedBtn.addEventListener('click', openRecoveryInspector);
 }
 if (elements.healDbBtn) {
-  elements.healDbBtn.addEventListener('click', triggerDatabaseHeal);
+  elements.healDbBtn.addEventListener('click', openHealConfirmDialog);
+}
+if (elements.closeHealConfirm && elements.healConfirmDialog) {
+  elements.closeHealConfirm.addEventListener('click', () => elements.healConfirmDialog.close());
+}
+if (elements.cancelHealBtn && elements.healConfirmDialog) {
+  elements.cancelHealBtn.addEventListener('click', () => elements.healConfirmDialog.close());
+}
+if (elements.confirmHealBtn && elements.healConfirmDialog) {
+  elements.confirmHealBtn.addEventListener('click', () => {
+    elements.healConfirmDialog.close();
+    void triggerDatabaseHeal();
+  });
 }
 elements.openChanges.addEventListener('click', openChanges);
 elements.closeChanges.addEventListener('click', () => elements.changesDialog.close());
@@ -3796,10 +4163,10 @@ async function pollLiveStatus() {
     }
 
     if (state.ingestionRunning && state.pollTick % 5 === 0) {
-      await loadRunLogs(true);
+      await Promise.all([loadRunLogs(true), loadMiningHub(true)]);
     } else if (prevIngestion && !state.ingestionRunning) {
       // Stagger post-stop updates instead of firing 9 heavy requests simultaneously
-      await Promise.all([loadOverview(true, true), loadMovies(), loadRunLogs(true)]);
+      await Promise.all([loadOverview(true, true), loadMovies(), loadRunLogs(true), loadMiningHub(true)]);
       await Promise.all([loadDiagnostics(true), loadTables(), loadGenres()]);
       await loadUserProfile(false);
       await Promise.all([loadRecommenderView(), loadClusters(false)]);

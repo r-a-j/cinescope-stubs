@@ -120,6 +120,12 @@ class CatalogItemFeatures:
     directors: list[tuple[int, str]] = field(default_factory=list)
     cast: list[tuple[int, str]] = field(default_factory=list)
     networks: list[str] = field(default_factory=list)
+    lists: list[str] = field(default_factory=list)
+    video_count: int = 0
+    award_count: int = 0
+    popularity_velocity: float = 1.0
+    imdb_rating: float | None = None
+    imdb_votes: int = 0
 
     @property
     def media_key(self) -> tuple[str, int]:
@@ -172,9 +178,11 @@ def get_cached_feature_space(
     media_filter: str = "all",
     ds_only: bool = True,
     include_user_id: str | None = "local",
-    max_items: int = 25_000,
+    max_items: int | None = None,
+    include_keys: tuple[tuple[str, int], ...] | None = None,
 ) -> CatalogFeatureSpace:
     """Return a cached CatalogFeatureSpace with O(1) revision checks and single-flight builds."""
+    effective_max = max_items if max_items is not None else (None if ds_only else 100_000)
     db_row = connection.execute("PRAGMA database_list").fetchone()
     db_id = db_row[2] if db_row and len(db_row) > 2 and db_row[2] else id(connection)
     catalog_rev = _read_catalog_revision(connection)
@@ -190,12 +198,14 @@ def get_cached_feature_space(
         if include_user_id
         else (0, None)
     )
+    norm_keys = tuple(sorted(set(include_keys))) if include_keys else ()
     cache_key = (
         db_id,
         media_filter,
         bool(ds_only),
         include_user_id,
-        int(max_items),
+        effective_max,
+        norm_keys,
         catalog_rev,
         uml_sig[0] if uml_sig else 0,
         uml_sig[1] if uml_sig else None,
@@ -226,7 +236,8 @@ def get_cached_feature_space(
                 media_filter=media_filter,
                 ds_only=ds_only,
                 include_user_id=include_user_id,
-                max_items=max_items,
+                max_items=effective_max,
+                include_keys=norm_keys or None,
             )
         finally:
             if query_only:
@@ -247,7 +258,8 @@ def build_catalog_feature_space(
     media_filter: str = "all",
     ds_only: bool = True,
     include_user_id: str | None = "local",
-    max_items: int | None = 25_000,
+    max_items: int | None = None,
+    include_keys: tuple[tuple[str, int], ...] | None = None,
 ) -> CatalogFeatureSpace:
     """Load catalog items via covering indexes and construct multi-view L2-normalized embeddings."""
     type_clause = "AND m.media_type = ?" if media_filter in {"movie", "tv"} else ""
@@ -287,12 +299,11 @@ def build_catalog_feature_space(
     )
 
     # Always merge the active user's enriched library items via a tiny indexed join
-    # instead of putting `OR EXISTS (...)` into the main 2M-row query.
+    # (including non-DS library items so personal taste/watchlist seeds are always represented).
+    seen_keys = {(r[0], int(r[1])) for r in rows}
     if include_user_id:
-        seen_keys = {(r[0], int(r[1])) for r in rows}
         user_params: list[Any] = [include_user_id]
         user_type_clause = ""
-        user_elig_clause = "AND m.ds_eligible = 1" if ds_only else ""
         if media_filter in {"movie", "tv"}:
             user_type_clause = "AND uml.media_type = ?"
             user_params.append(media_filter)
@@ -307,7 +318,6 @@ def build_catalog_feature_space(
               AND m.tmdb_active = 1
               AND m.adult = 0
               AND COALESCE(m.video, 0) = 0
-              {user_elig_clause}
               {user_type_clause}
             """,
             user_params,
@@ -317,6 +327,22 @@ def build_catalog_feature_space(
             if ukey not in seen_keys:
                 seen_keys.add(ukey)
                 rows.append(urow)
+
+    if include_keys:
+        for kmtype, ktid in include_keys:
+            if (kmtype, int(ktid)) in seen_keys:
+                continue
+            krow = connection.execute(
+                f"""
+                SELECT {select_cols}
+                FROM media_catalog m
+                WHERE m.media_type = ? AND m.tmdb_id = ? AND m.adult = 0
+                """,
+                (kmtype, int(ktid)),
+            ).fetchone()
+            if krow is not None:
+                seen_keys.add((krow[0], int(krow[1])))
+                rows.append(krow)
 
     if not rows:
         return CatalogFeatureSpace(
@@ -433,7 +459,7 @@ def build_catalog_feature_space(
         if idx is not None and len(items[idx].keywords) < 30:
             items[idx].keywords.append(kw_name.lower().strip())
 
-    # Batch-load key directors/creators & lead cast
+    # Batch-load key directors/creators & lead/recurring cast (deeper for TV aggregate_credits)
     for mtype, tid, ctype, job, billing, pid, pname in connection.execute(
         """
         SELECT mc.media_type, mc.tmdb_id, mc.credit_type, mc.job, mc.billing_order,
@@ -443,7 +469,7 @@ def build_catalog_feature_space(
           ON fk.media_type = mc.media_type AND fk.tmdb_id = mc.tmdb_id
         JOIN people p ON p.id = mc.person_id
         WHERE (mc.credit_type = 'crew' AND mc.job IN ('Director', 'Creator', 'Screenplay', 'Writer', 'Original Music Composer'))
-           OR (mc.credit_type = 'cast' AND COALESCE(mc.billing_order, 99) < 6)
+           OR (mc.credit_type = 'cast' AND COALESCE(mc.billing_order, 99) < 10)
         ORDER BY mc.credit_type DESC, COALESCE(mc.billing_order, 99) ASC
         """
     ):
@@ -454,14 +480,17 @@ def build_catalog_feature_space(
             if (int(pid), pname) not in items[idx].directors and len(items[idx].directors) < 4:
                 items[idx].directors.append((int(pid), pname))
         elif ctype == "cast":
-            if (int(pid), pname) not in items[idx].cast and len(items[idx].cast) < 6:
+            if (int(pid), pname) not in items[idx].cast and len(items[idx].cast) < 10:
                 items[idx].cast.append((int(pid), pname))
 
     # Batch-load TV networks
-    has_networks = connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='media_networks'"
-    ).fetchone()
-    if has_networks:
+    existing_tables = {
+        r[0]
+        for r in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()
+    }
+    if "media_networks" in existing_tables:
         for mtype, tid, net_name in connection.execute(
             """
             SELECT mn.media_type, mn.tmdb_id, tn.name
@@ -475,19 +504,91 @@ def build_catalog_feature_space(
             if idx is not None and len(items[idx].networks) < 4:
                 items[idx].networks.append(net_name)
 
-    # Batch-load 1 concise review snippet per item to enrich sparse synopses
-    seen_review_item: set[tuple[str, int]] = set()
+    # Batch-load TMDB curated list co-occurrence memberships (collaborative signal)
+    if "media_lists" in existing_tables:
+        for mtype, tid, list_id in connection.execute(
+            """
+            SELECT ml.media_type, ml.tmdb_id, ml.list_id
+            FROM media_lists ml
+            JOIN temp.cluster_feature_keys fk
+              ON fk.media_type = ml.media_type AND fk.tmdb_id = ml.tmdb_id
+            """
+        ):
+            idx = key_to_index.get((mtype, tid))
+            if idx is not None and len(items[idx].lists) < 15:
+                items[idx].lists.append(str(list_id))
+
+    # Batch-load video/trailer counts (production & marketing support proxy)
+    if "media_videos" in existing_tables:
+        for mtype, tid, vcnt in connection.execute(
+            """
+            SELECT mv.media_type, mv.tmdb_id, COUNT(*)
+            FROM media_videos mv
+            JOIN temp.cluster_feature_keys fk
+              ON fk.media_type = mv.media_type AND fk.tmdb_id = mv.tmdb_id
+            GROUP BY mv.media_type, mv.tmdb_id
+            """
+        ):
+            idx = key_to_index.get((mtype, tid))
+            if idx is not None:
+                items[idx].video_count = int(vcnt)
+
+    # Batch-load IMDb ratings, Wikidata awards, and Popularity Momentum when available
+    if "imdb_ratings" in existing_tables:
+        for mtype, tid, iavg, ivotes in connection.execute(
+            """
+            SELECT fk.media_type, fk.tmdb_id, ir.average_rating, ir.num_votes
+            FROM temp.cluster_feature_keys fk
+            JOIN media_catalog m ON m.media_type = fk.media_type AND m.tmdb_id = fk.tmdb_id
+            JOIN imdb_ratings ir ON ir.imdb_id = m.imdb_id
+            """
+        ):
+            idx = key_to_index.get((mtype, tid))
+            if idx is not None:
+                items[idx].imdb_rating = float(iavg)
+                items[idx].imdb_votes = int(ivotes)
+
+    if "wikidata_metadata" in existing_tables:
+        for mtype, tid, acnt in connection.execute(
+            """
+            SELECT fk.media_type, fk.tmdb_id, wm.award_count
+            FROM temp.cluster_feature_keys fk
+            JOIN media_catalog m ON m.media_type = fk.media_type AND m.tmdb_id = fk.tmdb_id
+            JOIN wikidata_metadata wm ON wm.wikidata_id = m.wikidata_id
+            WHERE wm.award_count > 0
+            """
+        ):
+            idx = key_to_index.get((mtype, tid))
+            if idx is not None:
+                items[idx].award_count = int(acnt)
+
+    if "media_popularity_momentum" in existing_tables:
+        for mtype, tid, vel in connection.execute(
+            """
+            SELECT pm.media_type, pm.tmdb_id, pm.velocity_ratio
+            FROM media_popularity_momentum pm
+            JOIN temp.cluster_feature_keys fk
+              ON fk.media_type = pm.media_type AND fk.tmdb_id = pm.tmdb_id
+            """
+        ):
+            idx = key_to_index.get((mtype, tid))
+            if idx is not None:
+                items[idx].popularity_velocity = float(vel)
+
+    # Batch-load up to 2 concise review snippets per item to capture tone/vibe language
+    review_counts: dict[tuple[str, int], int] = {}
     for mtype, tid, content in connection.execute(
         """
-        SELECT mr.media_type, mr.tmdb_id, SUBSTR(mr.content, 1, 360)
+        SELECT mr.media_type, mr.tmdb_id, SUBSTR(mr.content, 1, 420)
         FROM media_reviews mr
         JOIN temp.cluster_feature_keys fk
           ON fk.media_type = mr.media_type AND fk.tmdb_id = mr.tmdb_id
         """
     ):
         key = (mtype, tid)
-        if key not in seen_review_item and key in key_to_index:
-            seen_review_item.add(key)
+        seen_n = review_counts.get(key, 0)
+        if seen_n < 2 and key in key_to_index:
+            review_counts[key] = seen_n + 1
             raw_synopses[key_to_index[key]] += f" {content}"
     connection.execute("DROP TABLE temp.cluster_feature_keys")
 
@@ -522,13 +623,17 @@ def build_catalog_feature_space(
             tokens.append(f"dir:{pid}")
             tokens.append(f"dir:{pid}")
 
-        for pid, _ in item.cast[:4]:
+        for pid, _ in item.cast[:8]:
             tokens.append(f"cast:{pid}")
 
         if item.collection_id:
             tokens.append(f"col:{item.collection_id}")
         for net in item.networks:
             tokens.append(f"net:{net.lower()}")
+        for lid in item.lists[:15]:
+            tokens.append(f"list:{lid}")
+        if item.award_count > 0:
+            tokens.append("award:recognized")
 
         tag_docs.append("|".join(tokens))
 
@@ -536,7 +641,7 @@ def build_catalog_feature_space(
 
     # 1. Textual TF-IDF
     text_vec = TfidfVectorizer(
-        max_features=7500,
+        max_features=10_000,
         ngram_range=(1, 2),
         stop_words="english",
         sublinear_tf=True,
@@ -555,7 +660,7 @@ def build_catalog_feature_space(
         lowercase=True,
         sublinear_tf=True,
         min_df=1 if n_items < 100 else 2,
-        max_features=25_000,
+        max_features=35_000,
         dtype=np.float32,
     )
     tag_tfidf = tag_vec.fit_transform(tag_docs)
@@ -590,10 +695,12 @@ def build_catalog_feature_space(
     else:
         tag_dense = normalize(tag_tfidf.toarray(), norm="l2")
 
-    # Scalar metadata block (normalized Bayesian quality & log-popularity)
+    # Scalar metadata block (Bayesian quality, log-popularity, video/marketing richness & momentum)
     wr_arr = np.array([(it.weighted_rating - 6.5) / 2.0 for it in items], dtype=np.float32)
     pop_arr = np.array([math.log1p(max(0.0, it.popularity)) / 5.0 for it in items], dtype=np.float32)
-    meta_dense = normalize(np.column_stack([wr_arr, pop_arr]), norm="l2")
+    vid_arr = np.array([math.log1p(max(0, it.video_count)) / 3.0 for it in items], dtype=np.float32)
+    vel_arr = np.array([min(1.5, max(-0.5, math.log(max(0.2, it.popularity_velocity)))) for it in items], dtype=np.float32)
+    meta_dense = normalize(np.column_stack([wr_arr, pop_arr, vid_arr, vel_arr]), norm="l2")
 
     fused = np.hstack(
         [

@@ -20,6 +20,16 @@ from .catalog_store import (
 )
 from .cinescope_import import is_explicit_adult_payload, parse_cinescope_backup
 from .clustering import get_cluster_map_snapshot, run_catalog_clustering
+from .deep_mining import (
+    compute_popularity_momentum,
+    mine_collection_details,
+    mine_deep_pages,
+    mine_person_details,
+    mine_tv_seasons,
+    mine_wikidata_metadata,
+    reindex_local_raw_payloads,
+    sync_imdb_datasets,
+)
 from .models import ExportKind, InteractionEvent, MediaKey, MediaType, SignalType
 from .recommender import (
     build_user_taste_profile,
@@ -45,6 +55,7 @@ from .tmdb_ingest import (
     DEFAULT_ENV_FILE,
     DEFAULT_EXPORT,
     PROJECT_ROOT,
+    backfill_missing_raw_payloads,
     hydrate_user_library,
     ingest_export,
     iter_export_records,
@@ -91,6 +102,16 @@ TABLES = (
     "media_videos",
     "media_reviews",
     "media_alternative_titles",
+    "tmdb_lists",
+    "media_lists",
+    "media_translations",
+    "media_images",
+    "imdb_ratings",
+    "wikidata_metadata",
+    "tv_seasons",
+    "tv_episodes",
+    "media_popularity_momentum",
+    "enrichment_progress_state",
     "user_profiles",
     "user_media_library",
     "user_favorite_people",
@@ -117,6 +138,20 @@ ALL_SEVEN_EXPORT_KINDS = (
     ExportKind.PRODUCTION_COMPANY.value,
     ExportKind.PERSON.value,
 )
+DEEP_MINING_MODES = frozenset(
+    {
+        "backfill_raw_payloads",
+        "reindex_raw_payloads",
+        "deep_pages",
+        "sync_imdb",
+        "mine_wikidata",
+        "mine_collections",
+        "mine_people",
+        "mine_tv_seasons",
+        "compute_momentum",
+    }
+)
+ALLOWED_INGESTION_MODES = frozenset({"export", "hydrate_library", "retry_failed"}) | DEEP_MINING_MODES
 SORT_COLUMNS = {
     "title": "title",
     "year": "release_date",
@@ -390,6 +425,16 @@ class DashboardServer(ThreadingHTTPServer):
             "error": None,
             "runId": None,
         }
+        self.heal_status: dict[str, Any] = {
+            "status": "idle",
+            "step": 0,
+            "totalSteps": 6,
+            "percent": 0,
+            "label": None,
+            "result": None,
+            "error": None,
+            "runId": None,
+        }
         self.export_refresh: dict[str, Any] = {
             "status": "idle",
             "exportKind": "movie",
@@ -401,6 +446,16 @@ class DashboardServer(ThreadingHTTPServer):
             "finishedAt": None,
             "error": None,
             "comparison": None,
+            "runId": None,
+        }
+        self.heal_status: dict[str, Any] = {
+            "status": "idle",
+            "step": 0,
+            "totalSteps": 6,
+            "percent": 0,
+            "label": None,
+            "result": None,
+            "error": None,
             "runId": None,
         }
         super().__init__(server_address, DashboardHandler)
@@ -767,6 +822,7 @@ class DashboardServer(ThreadingHTTPServer):
         media_type: str = "movie",
         mode: str = "export",
         user_id: str | None = None,
+        include_existing: bool = False,
     ) -> bool:
         effective_user_id = user_id or self.active_backup_user_id or "local"
         target_export_path: Path | None = None
@@ -838,6 +894,30 @@ class DashboardServer(ThreadingHTTPServer):
                     "requests_per_second": requests_per_second,
                 },
                 name="tmdb-retry-failed",
+                daemon=True,
+            )
+        elif mode == "backfill_raw_payloads":
+            worker = threading.Thread(
+                target=self._run_backfill_raw_payloads,
+                args=(limit, stop_event),
+                kwargs={
+                    "media_type": media_type,
+                    "include_existing": include_existing,
+                    "requests_per_second": requests_per_second,
+                    "stop_on_error": stop_on_error,
+                },
+                name="tmdb-raw-payload-backfill",
+                daemon=True,
+            )
+        elif mode in DEEP_MINING_MODES:
+            worker = threading.Thread(
+                target=self._run_deep_mining_job,
+                args=(mode, limit, stop_event),
+                kwargs={
+                    "requests_per_second": requests_per_second,
+                    "stop_on_error": stop_on_error,
+                },
+                name=f"mining-{mode}",
                 daemon=True,
             )
         else:
@@ -993,6 +1073,115 @@ class DashboardServer(ThreadingHTTPServer):
         if status == "completed":
             self._schedule_auto_cluster_refresh()
 
+    def _run_backfill_raw_payloads(
+        self,
+        limit: int | None,
+        stop_event: threading.Event,
+        *,
+        media_type: str = "all",
+        include_existing: bool = False,
+        requests_per_second: float = 25.0,
+        stop_on_error: bool = False,
+    ) -> None:
+        title = (
+            "Full Catalog Raw JSON + Extended Metadata Refresh (Movies & TV)"
+            if include_existing
+            else "Backfill Missing Raw JSON Payloads (Movies & TV)"
+        )
+        run_ctx = self.run_logger.start_run(
+            "raw_payload_backfill",
+            title,
+            params={
+                "mediaType": media_type,
+                "limit": limit,
+                "includeExisting": include_existing,
+                "requestsPerSecond": requests_per_second,
+                "stopOnError": stop_on_error,
+            },
+        )
+        with self.ingestion_lock:
+            self.ingestion["runId"] = run_ctx.run_id
+
+        last_logged = 0
+
+        def update_progress(
+            processed: int, stored: int, not_found: int, tmdb_id: int, mtype: str
+        ) -> None:
+            nonlocal last_logged
+            with self.ingestion_lock:
+                self.ingestion.update(
+                    {
+                        "processed": processed,
+                        "stored": stored,
+                        "notFound": not_found,
+                        "currentId": tmdb_id,
+                        "mediaType": mtype,
+                    }
+                )
+            if processed - last_logged >= 25 or processed == 1:
+                last_logged = processed
+                run_ctx.progress(
+                    f"Backfilling {mtype.upper()} #{tmdb_id} · attempted={processed}, stored={stored}, not_found={not_found}",
+                    metrics={"processed": processed, "stored": stored, "notFound": not_found},
+                )
+
+        stats: dict[str, int] = {}
+        try:
+            token = load_access_token(self.env_file)
+            stats = backfill_missing_raw_payloads(
+                self.database_path,
+                token,
+                media_type=media_type,
+                limit=limit,
+                include_existing=include_existing,
+                requests_per_second=requests_per_second,
+                stop_on_error=stop_on_error,
+                stop_event=stop_event,
+                progress_callback=update_progress,
+                db_write_lock=self.db_write_lock,
+            )
+            processed = stats["processed"]
+            stored = stats["stored"]
+            not_found = stats["notFound"]
+            failed_cnt = stats.get("failed", 0)
+            status, error = self._resolve_run_outcome(
+                stop_event.is_set(), processed, stored, failed_cnt
+            )
+        except Exception as exception:
+            processed = stored = not_found = failed_cnt = 0
+            status = "failed"
+            error = str(exception)
+            run_ctx.error("Raw payload backfill aborted", exc=exception)
+            logging.getLogger(__name__).exception("Raw payload backfill aborted")
+
+        run_ctx.finish(
+            status,
+            metrics=stats
+            or {
+                "processed": processed,
+                "stored": stored,
+                "notFound": not_found,
+                "failed": failed_cnt,
+            },
+            error_message=error,
+        )
+        with self.ingestion_lock:
+            self.ingestion.update(
+                {
+                    "status": status,
+                    "error": error,
+                    "finishedAt": datetime.now(timezone.utc).isoformat(),
+                    "processed": processed,
+                    "stored": stored,
+                    "notFound": not_found,
+                    "failed": failed_cnt,
+                }
+            )
+            self.ingestion_stop_event = None
+        self.invalidate_caches()
+        if status == "completed":
+            self._schedule_auto_cluster_refresh()
+
     def _run_retry_failed(
         self,
         limit: int | None,
@@ -1085,6 +1274,299 @@ class DashboardServer(ThreadingHTTPServer):
             self.ingestion_stop_event = None
         self.invalidate_caches()
         if status == "completed":
+            self._schedule_auto_cluster_refresh()
+
+    def _run_backfill_raw_payloads(
+        self,
+        limit: int | None,
+        stop_event: threading.Event,
+        *,
+        media_type: str = "all",
+        include_existing: bool = False,
+        requests_per_second: float = 25.0,
+        stop_on_error: bool = False,
+    ) -> None:
+        title = (
+            "Full Catalog Raw JSON + Extended Metadata Refresh (Movies & TV)"
+            if include_existing
+            else "Backfill Missing Raw JSON Payloads (Movies & TV)"
+        )
+        run_ctx = self.run_logger.start_run(
+            "raw_payload_backfill",
+            title,
+            params={
+                "mediaType": media_type,
+                "limit": limit,
+                "includeExisting": include_existing,
+                "requestsPerSecond": requests_per_second,
+                "stopOnError": stop_on_error,
+            },
+        )
+        with self.ingestion_lock:
+            self.ingestion["runId"] = run_ctx.run_id
+
+        last_logged = 0
+
+        def update_progress(
+            processed: int, stored: int, not_found: int, tmdb_id: int, mtype: str
+        ) -> None:
+            nonlocal last_logged
+            with self.ingestion_lock:
+                self.ingestion.update(
+                    {
+                        "processed": processed,
+                        "stored": stored,
+                        "notFound": not_found,
+                        "currentId": tmdb_id,
+                        "mediaType": mtype,
+                    }
+                )
+            if processed - last_logged >= 25 or processed == 1:
+                last_logged = processed
+                run_ctx.progress(
+                    f"Backfilling {mtype.upper()} #{tmdb_id} · attempted={processed}, stored={stored}, not_found={not_found}",
+                    metrics={"processed": processed, "stored": stored, "notFound": not_found},
+                )
+
+        stats: dict[str, int] = {}
+        try:
+            token = load_access_token(self.env_file)
+            stats = backfill_missing_raw_payloads(
+                self.database_path,
+                token,
+                media_type=media_type,
+                limit=limit,
+                include_existing=include_existing,
+                requests_per_second=requests_per_second,
+                stop_on_error=stop_on_error,
+                stop_event=stop_event,
+                progress_callback=update_progress,
+                db_write_lock=self.db_write_lock,
+            )
+            processed = stats["processed"]
+            stored = stats["stored"]
+            not_found = stats["notFound"]
+            failed_cnt = stats.get("failed", 0)
+            status, error = self._resolve_run_outcome(
+                stop_event.is_set(), processed, stored, failed_cnt
+            )
+        except Exception as exception:
+            processed = stored = not_found = failed_cnt = 0
+            status = "failed"
+            error = str(exception)
+            run_ctx.error("Raw payload backfill aborted", exc=exception)
+            logging.getLogger(__name__).exception("Raw payload backfill aborted")
+
+        run_ctx.finish(
+            status,
+            metrics=stats
+            or {
+                "processed": processed,
+                "stored": stored,
+                "notFound": not_found,
+                "failed": failed_cnt,
+            },
+            error_message=error,
+        )
+        with self.ingestion_lock:
+            self.ingestion.update(
+                {
+                    "status": status,
+                    "error": error,
+                    "finishedAt": datetime.now(timezone.utc).isoformat(),
+                    "processed": processed,
+                    "stored": stored,
+                    "notFound": not_found,
+                    "failed": failed_cnt,
+                }
+            )
+            self.ingestion_stop_event = None
+        self.invalidate_caches()
+        if status == "completed":
+            self._schedule_auto_cluster_refresh()
+
+    def _run_deep_mining_job(
+        self,
+        mode: str,
+        limit: int | None,
+        stop_event: threading.Event,
+        *,
+        requests_per_second: float = 25.0,
+        stop_on_error: bool = False,
+    ) -> None:
+        job_meta = {
+            "reindex_raw_payloads": ("local_reindex", "Local Re-Index from Raw JSON (Lists, Translations, Images, Smart DS)"),
+            "deep_pages": ("deep_pages", "TMDB Deep Pages 2-5 (Lists, Reviews & Recommendations)"),
+            "sync_imdb": ("imdb_sync", "Sync IMDb Public Ratings TSV & Blended Eligibility"),
+            "mine_wikidata": ("wikidata_mining", "Mine Wikidata Awards, Movements & External IDs"),
+            "mine_collections": ("collection_mining", "Mine TMDB Collection Details & Overviews"),
+            "mine_people": ("people_mining", "Mine TMDB People Biographies & Credits Metadata"),
+            "mine_tv_seasons": ("tv_seasons_mining", "Mine TMDB TV Seasons & Episode Ratings"),
+            "compute_momentum": ("momentum_compute", "Compute Daily Export Popularity Momentum"),
+        }
+        run_type, title = job_meta.get(mode, (mode, f"Deep Mining ({mode})"))
+        run_ctx = self.run_logger.start_run(
+            run_type,
+            title,
+            params={
+                "mode": mode,
+                "limit": limit,
+                "requestsPerSecond": requests_per_second,
+                "stopOnError": stop_on_error,
+            },
+        )
+        with self.ingestion_lock:
+            self.ingestion["runId"] = run_ctx.run_id
+
+        last_logged = 0
+
+        def update_progress(
+            processed: int, stored: int, not_found: int, current_id: int, label: str
+        ) -> None:
+            nonlocal last_logged
+            with self.ingestion_lock:
+                self.ingestion.update(
+                    {
+                        "processed": processed,
+                        "stored": stored,
+                        "notFound": not_found,
+                        "currentId": current_id,
+                        "mediaType": label,
+                    }
+                )
+            if processed - last_logged >= 25 or processed == 1:
+                last_logged = processed
+                run_ctx.progress(
+                    f"[{label.upper()}] #{current_id} · attempted={processed}, stored={stored}, not_found={not_found}",
+                    metrics={"processed": processed, "stored": stored, "notFound": not_found},
+                )
+
+        stats: dict[str, Any] = {}
+        try:
+            exports_dir = self.database_path.parent / "exports"
+            if mode == "reindex_raw_payloads":
+                stats = reindex_local_raw_payloads(
+                    self.database_path,
+                    limit=limit,
+                    stop_event=stop_event,
+                    progress_callback=update_progress,
+                    db_write_lock=self.db_write_lock,
+                )
+            elif mode == "sync_imdb":
+                stats = sync_imdb_datasets(
+                    self.database_path,
+                    exports_dir,
+                    stop_event=stop_event,
+                    progress_callback=update_progress,
+                    db_write_lock=self.db_write_lock,
+                )
+            elif mode == "mine_wikidata":
+                stats = mine_wikidata_metadata(
+                    self.database_path,
+                    limit=limit,
+                    requests_per_second=min(5.0, max(1.0, requests_per_second / 5.0)),
+                    stop_on_error=stop_on_error,
+                    stop_event=stop_event,
+                    progress_callback=update_progress,
+                    db_write_lock=self.db_write_lock,
+                )
+            elif mode == "compute_momentum":
+                stats = compute_popularity_momentum(
+                    self.database_path,
+                    exports_dir,
+                    stop_event=stop_event,
+                    progress_callback=update_progress,
+                    db_write_lock=self.db_write_lock,
+                )
+            else:
+                token = load_access_token(self.env_file)
+                if mode == "deep_pages":
+                    stats = mine_deep_pages(
+                        self.database_path,
+                        token,
+                        limit=limit,
+                        requests_per_second=requests_per_second,
+                        stop_on_error=stop_on_error,
+                        stop_event=stop_event,
+                        progress_callback=update_progress,
+                        db_write_lock=self.db_write_lock,
+                    )
+                elif mode == "mine_collections":
+                    stats = mine_collection_details(
+                        self.database_path,
+                        token,
+                        limit=limit,
+                        requests_per_second=requests_per_second,
+                        stop_on_error=stop_on_error,
+                        stop_event=stop_event,
+                        progress_callback=update_progress,
+                        db_write_lock=self.db_write_lock,
+                    )
+                elif mode == "mine_people":
+                    stats = mine_person_details(
+                        self.database_path,
+                        token,
+                        limit=limit,
+                        requests_per_second=requests_per_second,
+                        stop_on_error=stop_on_error,
+                        stop_event=stop_event,
+                        progress_callback=update_progress,
+                        db_write_lock=self.db_write_lock,
+                    )
+                elif mode == "mine_tv_seasons":
+                    stats = mine_tv_seasons(
+                        self.database_path,
+                        token,
+                        limit=limit,
+                        requests_per_second=requests_per_second,
+                        stop_on_error=stop_on_error,
+                        stop_event=stop_event,
+                        progress_callback=update_progress,
+                        db_write_lock=self.db_write_lock,
+                    )
+                else:
+                    raise ValueError(f"Unsupported mining mode: {mode}")
+
+            processed = int(stats.get("processed", 0))
+            stored = int(stats.get("stored", 0))
+            not_found = int(stats.get("notFound", 0))
+            failed_cnt = int(stats.get("failed", 0))
+            status, error = self._resolve_run_outcome(
+                stop_event.is_set(), processed, stored, failed_cnt
+            )
+        except Exception as exception:
+            processed = stored = not_found = failed_cnt = 0
+            status = "failed"
+            error = str(exception)
+            run_ctx.error(f"Deep mining job '{mode}' aborted", exc=exception)
+            logging.getLogger(__name__).exception("Deep mining job %s aborted", mode)
+
+        run_ctx.finish(
+            status,
+            metrics=stats
+            or {
+                "processed": processed,
+                "stored": stored,
+                "notFound": not_found,
+                "failed": failed_cnt,
+            },
+            error_message=error,
+        )
+        with self.ingestion_lock:
+            self.ingestion.update(
+                {
+                    "status": status,
+                    "error": error,
+                    "finishedAt": datetime.now(timezone.utc).isoformat(),
+                    "processed": processed,
+                    "stored": stored,
+                    "notFound": not_found,
+                    "failed": failed_cnt,
+                }
+            )
+            self.ingestion_stop_event = None
+        self.invalidate_caches()
+        if status == "completed" and mode in {"sync_imdb", "reindex_raw_payloads"}:
             self._schedule_auto_cluster_refresh()
 
     def _run_ingestion(
@@ -1278,6 +1760,115 @@ class DashboardServer(ThreadingHTTPServer):
         if status == "completed":
             self._schedule_auto_cluster_refresh()
 
+    def _run_backfill_raw_payloads(
+        self,
+        limit: int | None,
+        stop_event: threading.Event,
+        *,
+        media_type: str = "all",
+        include_existing: bool = False,
+        requests_per_second: float = 25.0,
+        stop_on_error: bool = False,
+    ) -> None:
+        title = (
+            "Full Catalog Raw JSON + Extended Metadata Refresh (Movies & TV)"
+            if include_existing
+            else "Backfill Missing Raw JSON Payloads (Movies & TV)"
+        )
+        run_ctx = self.run_logger.start_run(
+            "raw_payload_backfill",
+            title,
+            params={
+                "mediaType": media_type,
+                "limit": limit,
+                "includeExisting": include_existing,
+                "requestsPerSecond": requests_per_second,
+                "stopOnError": stop_on_error,
+            },
+        )
+        with self.ingestion_lock:
+            self.ingestion["runId"] = run_ctx.run_id
+
+        last_logged = 0
+
+        def update_progress(
+            processed: int, stored: int, not_found: int, tmdb_id: int, mtype: str
+        ) -> None:
+            nonlocal last_logged
+            with self.ingestion_lock:
+                self.ingestion.update(
+                    {
+                        "processed": processed,
+                        "stored": stored,
+                        "notFound": not_found,
+                        "currentId": tmdb_id,
+                        "mediaType": mtype,
+                    }
+                )
+            if processed - last_logged >= 25 or processed == 1:
+                last_logged = processed
+                run_ctx.progress(
+                    f"Backfilling {mtype.upper()} #{tmdb_id} · attempted={processed}, stored={stored}, not_found={not_found}",
+                    metrics={"processed": processed, "stored": stored, "notFound": not_found},
+                )
+
+        stats: dict[str, int] = {}
+        try:
+            token = load_access_token(self.env_file)
+            stats = backfill_missing_raw_payloads(
+                self.database_path,
+                token,
+                media_type=media_type,
+                limit=limit,
+                include_existing=include_existing,
+                requests_per_second=requests_per_second,
+                stop_on_error=stop_on_error,
+                stop_event=stop_event,
+                progress_callback=update_progress,
+                db_write_lock=self.db_write_lock,
+            )
+            processed = stats["processed"]
+            stored = stats["stored"]
+            not_found = stats["notFound"]
+            failed_cnt = stats.get("failed", 0)
+            status, error = self._resolve_run_outcome(
+                stop_event.is_set(), processed, stored, failed_cnt
+            )
+        except Exception as exception:
+            processed = stored = not_found = failed_cnt = 0
+            status = "failed"
+            error = str(exception)
+            run_ctx.error("Raw payload backfill aborted", exc=exception)
+            logging.getLogger(__name__).exception("Raw payload backfill aborted")
+
+        run_ctx.finish(
+            status,
+            metrics=stats
+            or {
+                "processed": processed,
+                "stored": stored,
+                "notFound": not_found,
+                "failed": failed_cnt,
+            },
+            error_message=error,
+        )
+        with self.ingestion_lock:
+            self.ingestion.update(
+                {
+                    "status": status,
+                    "error": error,
+                    "finishedAt": datetime.now(timezone.utc).isoformat(),
+                    "processed": processed,
+                    "stored": stored,
+                    "notFound": not_found,
+                    "failed": failed_cnt,
+                }
+            )
+            self.ingestion_stop_event = None
+        self.invalidate_caches()
+        if status == "completed":
+            self._schedule_auto_cluster_refresh()
+
     def start_export_refresh(self, export_kind: str = ExportKind.MOVIE.value) -> bool:
         total_count = 7 if export_kind == "all_entities" else 1
         first_kind = ExportKind.MOVIE.value if export_kind == "all_entities" else export_kind
@@ -1291,6 +1882,7 @@ class DashboardServer(ThreadingHTTPServer):
                 self.export_refresh = {
                     "status": "running",
                     "exportKind": export_kind,
+                    "phase": "preflight" if export_kind == "all_entities" else "importing",
                     "currentKind": first_kind,
                     "currentLabel": EXPORT_LABELS.get(first_kind, first_kind),
                     "completedCount": 0,
@@ -1493,33 +2085,40 @@ class DashboardServer(ThreadingHTTPServer):
         try:
             if is_all:
                 run_ctx.info("Preflighting all 7 exports before database changes…")
-                if ExportKind.MOVIE.value not in kinds:
-                    pass
-                else:
-                    (
-                        movie_current,
-                        movie_current_path,
-                        movie_previous,
-                        movie_previous_path,
-                    ) = resolve_and_download_latest_pair(self.export_directory)
-                    movie_preflight_pair = (
-                        movie_current,
-                        movie_current_path,
-                        movie_previous,
-                        movie_previous_path,
-                    )
-                    preflight[ExportKind.MOVIE.value] = (
-                        movie_current,
-                        movie_current_path,
-                        validate_export_file(movie_current_path, ExportKind.MOVIE.value),
-                    )
-                for kind in kinds:
+                for pre_idx, kind in enumerate(kinds):
+                    label = EXPORT_LABELS.get(kind, kind)
+                    with self.ingestion_lock:
+                        self.export_refresh.update(
+                            {
+                                "phase": "preflight",
+                                "currentKind": kind,
+                                "currentLabel": label,
+                                "completedCount": pre_idx,
+                            }
+                        )
                     if kind == ExportKind.MOVIE.value:
-                        continue
-                    snap_date, snap_path, validated_count = resolve_and_download_latest_single(
-                        self.export_directory, export_kind=kind
-                    )
-                    preflight[kind] = (snap_date, snap_path, validated_count)
+                        (
+                            movie_current,
+                            movie_current_path,
+                            movie_previous,
+                            movie_previous_path,
+                        ) = resolve_and_download_latest_pair(self.export_directory)
+                        movie_preflight_pair = (
+                            movie_current,
+                            movie_current_path,
+                            movie_previous,
+                            movie_previous_path,
+                        )
+                        preflight[ExportKind.MOVIE.value] = (
+                            movie_current,
+                            movie_current_path,
+                            validate_export_file(movie_current_path, ExportKind.MOVIE.value),
+                        )
+                    else:
+                        snap_date, snap_path, validated_count = resolve_and_download_latest_single(
+                            self.export_directory, export_kind=kind
+                        )
+                        preflight[kind] = (snap_date, snap_path, validated_count)
                 run_ctx.info("All 7 exports preflighted successfully; starting atomic database sync…")
                 batch_store = CatalogStore(self.database_path)
                 batch_store.connection.execute("BEGIN")
@@ -1529,6 +2128,7 @@ class DashboardServer(ThreadingHTTPServer):
                 with self.ingestion_lock:
                     self.export_refresh.update(
                         {
+                            "phase": "importing",
                             "currentKind": kind,
                             "currentLabel": label,
                             "completedCount": idx,
@@ -1628,6 +2228,7 @@ class DashboardServer(ThreadingHTTPServer):
             self.export_refresh.update(
                 {
                     "status": status,
+                    "phase": "done" if status == "completed" else status,
                     "currentKind": None,
                     "currentLabel": None,
                     "completedCount": len(kinds) if status == "completed" else self.export_refresh.get("completedCount", 0),
@@ -1675,6 +2276,7 @@ class DashboardServer(ThreadingHTTPServer):
             self.export_refresh.update(
                 {
                     "status": status,
+                    "phase": "done" if status == "completed" else status,
                     "currentKind": None,
                     "currentLabel": None,
                     "completedCount": 1 if status == "completed" else 0,
@@ -1913,6 +2515,54 @@ class DashboardServer(ThreadingHTTPServer):
             if succeeded:
                 self._schedule_auto_cluster_refresh()
 
+    def heal_status_snapshot(self) -> dict[str, Any]:
+        with self.ingestion_lock:
+            return dict(self.heal_status)
+
+    def start_async_heal(self) -> bool:
+        with self.ingestion_lock:
+            if self.heal_status.get("status") == "running":
+                return False
+            self.heal_status = {
+                "status": "running",
+                "step": 0,
+                "totalSteps": 6,
+                "percent": 5,
+                "label": "Starting SQLite catalog verification…",
+                "result": None,
+                "error": None,
+                "runId": None,
+            }
+
+        def _worker() -> None:
+            try:
+                result = self.heal_catalog_integrity()
+                with self.ingestion_lock:
+                    self.heal_status.update(
+                        {
+                            "status": "completed",
+                            "step": 6,
+                            "totalSteps": 6,
+                            "percent": 100,
+                            "label": "Verification complete",
+                            "result": result,
+                            "error": None,
+                            "runId": result.get("runId"),
+                        }
+                    )
+            except Exception as exc:
+                with self.ingestion_lock:
+                    self.heal_status.update(
+                        {
+                            "status": "failed",
+                            "label": f"Verification failed: {exc}",
+                            "error": str(exc),
+                        }
+                    )
+
+        threading.Thread(target=_worker, name="tmdb-db-heal", daemon=True).start()
+        return True
+
     def heal_catalog_integrity(self) -> dict[str, Any]:
         ingestion_active = self.ingestion_snapshot()["status"] in {"running", "stopping"}
         run_ctx = self.run_logger.start_run(
@@ -1920,18 +2570,36 @@ class DashboardServer(ThreadingHTTPServer):
             "Verify & Heal SQLite Catalog Integrity",
             params={"resetFetching": not ingestion_active, "recountTables": True, "deepCheck": True},
         )
+        with self.ingestion_lock:
+            self.heal_status["runId"] = run_ctx.run_id
+
+        def on_step(step: int, total: int, label: str) -> None:
+            pct = min(98, max(5, int(round((step - 0.3) * 100 / total))))
+            with self.ingestion_lock:
+                self.heal_status.update(
+                    {
+                        "step": step,
+                        "totalSteps": total,
+                        "percent": pct,
+                        "label": label,
+                    }
+                )
+            run_ctx.progress(f"Step {step}/{total}: {label}")
+
         try:
             store = CatalogStore(self.database_path, write_lock=self.db_write_lock)
             try:
                 healed = store.reconcile_catalog_integrity(
                     reset_fetching=not ingestion_active,
                     recount_tables=True,
+                    progress_cb=on_step,
                 )
                 diagnostics = inspect_catalog_integrity(
                     store.connection,
                     user_id=self.active_backup_user_id or "local",
                     ingestion_running=ingestion_active,
                     deep_check=True,
+                    progress_cb=on_step,
                 )
             finally:
                 store.close()
@@ -2011,6 +2679,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._serve_export()
         elif request.path == "/api/exports":
             self._serve_exports_hub()
+        elif request.path == "/api/mining/overview":
+            self._serve_mining_overview()
         elif request.path == "/api/runs":
             self._serve_runs(query)
         elif request.path.startswith("/api/runs/"):
@@ -2092,9 +2762,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
 
         mode = payload.get("mode", "export")
-        if mode not in {"export", "hydrate_library", "retry_failed"}:
+        if mode not in ALLOWED_INGESTION_MODES:
             self._send_json(
-                400, {"error": "mode must be 'export', 'hydrate_library', or 'retry_failed'"}
+                400,
+                {"error": f"Unsupported mode '{mode}'"},
             )
             return
 
@@ -2112,7 +2783,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
         all_records = payload.get("all", False)
         limit = payload.get("limit")
-        if mode in {"hydrate_library", "retry_failed"} and limit is None:
+        if (mode in {"hydrate_library", "retry_failed"} or mode in DEEP_MINING_MODES) and limit is None:
             all_records = True
         if all_records is True and "limit" not in payload:
             limit = None
@@ -2163,6 +2834,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if not isinstance(retry_failed, bool):
             self._send_json(400, {"error": "retryFailed must be a boolean"})
             return
+        include_existing = payload.get("includeExisting", False)
+        if not isinstance(include_existing, bool):
+            self._send_json(400, {"error": "includeExisting must be a boolean"})
+            return
 
         if mode == "export":
             if media_type in {"movie", "all"} and not self.server.export_path.is_file():
@@ -2189,6 +2864,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             retry_failed=retry_failed,
             media_type=media_type,
             mode=mode,
+            include_existing=include_existing,
         ):
             self._send_json(
                 202,
@@ -2197,7 +2873,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     "target": limit,
                     "mode": (
                         mode
-                        if mode in {"hydrate_library", "retry_failed"}
+                        if (mode in {"hydrate_library", "retry_failed"} or mode in DEEP_MINING_MODES)
                         else ("all" if limit is None else "batch")
                     ),
                     "mediaType": media_type,
@@ -2288,6 +2964,19 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self._send_json(200, summary)
 
     def _handle_post_diagnostics_heal(self) -> None:
+        raw_len = int(self.headers.get("Content-Length") or "0")
+        async_mode = False
+        if raw_len > 0:
+            payload = self._read_json_body()
+            if payload is None:
+                return
+            async_mode = isinstance(payload, dict) and payload.get("async") is True
+        if async_mode:
+            if not self.server.start_async_heal():
+                self._send_json(409, {"error": "Database verification is already running"})
+                return
+            self._send_json(202, self.server.heal_status_snapshot())
+            return
         try:
             result = self.server.heal_catalog_integrity()
         except (OSError, sqlite3.Error, RuntimeError) as error:
@@ -2317,6 +3006,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
         finally:
             connection.close()
+        diagnostics["healStatus"] = self.server.heal_status_snapshot()
         self._send_json(200, diagnostics)
 
     def _handle_post_interaction(self) -> None:
@@ -2617,6 +3307,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
 
         media_filter = query.get("mediaType", ["all"])[0].strip()
+        availability = query.get("availability", ["any"])[0].strip()
+        if availability not in {"any", "region_any", "region_flatrate"}:
+            self._send_json(400, {"error": "availability must be 'any', 'region_any', or 'region_flatrate'"})
+            return
         try:
             limit = min(40, max(1, int(query.get("limit", ["16"])[0])))
         except ValueError:
@@ -2638,6 +3332,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 mode=mode,
                 media_filter=media_filter,
                 limit=limit,
+                availability=availability,
             )
             payload["requiresBackup"] = False
         except (sqlite3.Error, ValueError) as error:
@@ -2647,10 +3342,20 @@ class DashboardHandler(BaseHTTPRequestHandler):
             connection.close()
         self._send_json(200, payload)
 
+    def _active_user_region(self, connection: sqlite3.Connection) -> str:
+        uid = self.server.active_backup_user_id or "local"
+        row = connection.execute(
+            "SELECT region FROM user_profiles WHERE user_id = ?", (uid,)
+        ).fetchone()
+        return str(row[0]).upper() if row and row[0] else "US"
+
     def _serve_similar_recommendations(self, query: dict[str, list[str]]) -> None:
         media_type = query.get("mediaType", ["movie"])[0].strip()
         media_filter = query.get("mediaFilter", ["all"])[0].strip()
         include_col = query.get("includeCollection", ["0"])[0] in {"1", "true"}
+        availability = query.get("availability", ["any"])[0].strip()
+        if availability not in {"any", "region_any", "region_flatrate"}:
+            availability = "any"
         try:
             tmdb_id = int(query.get("tmdbId", ["0"])[0])
             limit = min(30, max(1, int(query.get("limit", ["12"])[0])))
@@ -2664,6 +3369,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if connection is None:
             return
         try:
+            region = self._active_user_region(connection)
             payload = recommend_similar_items(
                 connection,
                 media_type=media_type,
@@ -2671,6 +3377,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 limit=limit,
                 media_filter=media_filter,
                 include_same_collection=include_col,
+                region=region,
+                availability=availability,
             )
         except ValueError as error:
             self._send_json(404, {"error": str(error)})
@@ -2685,6 +3393,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def _serve_vibe_recommendations(self, query: dict[str, list[str]]) -> None:
         vibe_q = query.get("q", [""])[0].strip()[:160]
         media_filter = query.get("mediaFilter", ["all"])[0].strip()
+        availability = query.get("availability", ["any"])[0].strip()
+        if availability not in {"any", "region_any", "region_flatrate"}:
+            availability = "any"
         cluster_id: int | None = None
         if query.get("clusterId") and query["clusterId"][0] != "":
             try:
@@ -2701,12 +3412,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if connection is None:
             return
         try:
+            region = self._active_user_region(connection)
             payload = recommend_by_vibe_or_cluster(
                 connection,
                 query=vibe_q,
                 cluster_id=cluster_id,
                 media_filter=media_filter,
                 limit=limit,
+                region=region,
+                availability=availability,
             )
         except sqlite3.Error as error:
             self._send_json(500, {"error": f"Unable to run vibe search: {error}"})
@@ -2714,6 +3428,17 @@ class DashboardHandler(BaseHTTPRequestHandler):
         finally:
             connection.close()
         self._send_json(200, payload)
+
+    def _serve_mining_overview(self) -> None:
+        store = CatalogStore(self.server.database_path, write_lock=self.server.db_write_lock)
+        try:
+            overview = store.get_mining_overview()
+        except sqlite3.Error as error:
+            self._send_json(500, {"error": f"Unable to read mining overview: {error}"})
+            return
+        finally:
+            store.close()
+        self._send_json(200, overview)
 
     def _has_local_host(self) -> bool:
         host = self.headers.get("Host", "")
@@ -3068,7 +3793,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         valid_kinds = {
             "snapshot": {"added", "removed"},
             "enrichment": {"not_enriched", "missing_from_snapshot"},
-            "recovery": {"failed_records", "missing_library"},
+            "recovery": {"failed_records", "missing_library", "rejected_records"},
         }
         if scope not in valid_kinds or kind not in valid_kinds[scope]:
             self._send_json(400, {"error": "Invalid change scope or category"})
@@ -3104,17 +3829,30 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 kind,
             ]
             search_fields = "(CAST(tmdb_id AS TEXT) LIKE ? ESCAPE '\\' OR original_title LIKE ? ESCAPE '\\')"
-        elif scope == "recovery" and kind == "failed_records":
-            select = """
+        elif scope == "recovery" and kind in {"failed_records", "rejected_records"}:
+            is_rejected = kind == "rejected_records"
+            status_target = "rejected" if is_rejected else "failed"
+            reason_expr = (
+                "CASE WHEN LOWER(COALESCE(st.error, '')) LIKE '%adult%' OR LOWER(COALESCE(st.error, '')) LIKE '%18+%' "
+                "THEN 'Excluded by content policy' ELSE COALESCE(st.error, 'Excluded by content policy') END"
+                if is_rejected
+                else "COALESCE(st.error, 'Request failed')"
+            )
+            adult_expr = (
+                "COALESCE(m_inv.adult, tv_inv.adult, uml.is_adult, 1)"
+                if is_rejected
+                else "0"
+            )
+            select = f"""
                 st.tmdb_id,
                 UPPER(st.media_type) || ' · ' ||
                 COALESCE(uml.stub_title, m_inv.original_title, tv_inv.original_name, '#' || st.tmdb_id) ||
-                ' — ' || COALESCE(st.error, 'Request failed') ||
+                ' — ' || {reason_expr} ||
                 ' (attempts: ' || st.attempts || ')' AS title,
                 COALESCE(m_inv.popularity, tv_inv.popularity) AS popularity,
-                0 AS adult,
+                {adult_expr} AS adult,
                 0 AS video,
-                'failed_records' AS change_type,
+                '{kind}' AS change_type,
                 st.updated_at AS comparison_date
             """
             from_clause = """
@@ -3128,10 +3866,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 LEFT JOIN tv_id_inventory tv_inv
                   ON st.media_type = 'tv' AND tv_inv.tmdb_id = st.tmdb_id
             """
-            conditions = [
-                "st.status = 'failed'",
-                "COALESCE(m_inv.adult, tv_inv.adult, uml.is_adult, 0) = 0",
-            ]
+            conditions = [f"st.status = '{status_target}'"]
+            if not is_rejected:
+                conditions.append("COALESCE(m_inv.adult, tv_inv.adult, uml.is_adult, 0) = 0")
             params = [active_uid]
             search_fields = (
                 "(CAST(st.tmdb_id AS TEXT) LIKE ? ESCAPE '\\' "
@@ -3522,6 +4259,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     """
                     SELECT error_id, tmdb_id, phase, message, occurred_at
                     FROM ingestion_errors
+                    WHERE phase != 'rejected'
                     ORDER BY error_id DESC
                     LIMIT 20
                     """

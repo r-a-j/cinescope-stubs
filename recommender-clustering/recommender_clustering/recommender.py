@@ -96,7 +96,52 @@ def _serialize_catalog_card(
         "score": round(float(raw_score), 4),
         "tasteIsland": island_label,
         "watchProviders": providers or [],
+        "imdbRating": round(item.imdb_rating, 1) if item.imdb_rating is not None else None,
+        "imdbVotes": item.imdb_votes,
+        "awardCount": item.award_count,
+        "popularityVelocity": round(item.popularity_velocity, 2),
+        "videoCount": item.video_count,
     }
+
+
+def _load_region_available_keys(
+    connection: sqlite3.Connection,
+    keys: list[tuple[str, int]],
+    region: str | None,
+    *,
+    flatrate_only: bool = False,
+) -> set[tuple[str, int]]:
+    """Fast PK-indexed check for which candidate keys are available in `region`."""
+    if not keys or not region:
+        return set()
+    by_type: dict[str, list[int]] = {}
+    for mtype, tid in keys:
+        by_type.setdefault(mtype, []).append(int(tid))
+    upper_region = region.upper()
+    mon_clause = (
+        "AND monetization_type IN ('flatrate', 'free')"
+        if flatrate_only
+        else ""
+    )
+    available: set[tuple[str, int]] = set()
+    for mtype, tids in by_type.items():
+        unique_ids = list(dict.fromkeys(tids))
+        for start in range(0, len(unique_ids), 800):
+            chunk = unique_ids[start : start + 800]
+            placeholders = ",".join("?" for _ in chunk)
+            for (tid,) in connection.execute(
+                f"""
+                SELECT DISTINCT tmdb_id
+                FROM media_watch_providers
+                WHERE media_type = ?
+                  AND tmdb_id IN ({placeholders})
+                  AND region = ?
+                  {mon_clause}
+                """,
+                (mtype, *chunk, upper_region),
+            ):
+                available.add((mtype, int(tid)))
+    return available
 
 
 def _load_region_providers(
@@ -144,10 +189,17 @@ def recommend_similar_items(
     media_filter: str = "all",
     include_same_collection: bool = False,
     allow_adult: bool = False,
+    region: str | None = None,
+    availability: str = "any",
     space: CatalogFeatureSpace | None = None,
 ) -> dict[str, Any]:
     """Scenario 1: Hybrid Item-to-Item similarity with multi-view features & explainability."""
-    fspace = space or get_cached_feature_space(connection, media_filter="all", ds_only=False)
+    fspace = space or get_cached_feature_space(
+        connection,
+        media_filter="all",
+        ds_only=True,
+        include_keys=((media_type, int(tmdb_id)),),
+    )
     seed_idx = fspace.key_to_index.get((media_type, int(tmdb_id)))
     if seed_idx is None:
         raise ValueError(f"{media_type.upper()} #{tmdb_id} is not in the enriched local catalog.")
@@ -178,6 +230,7 @@ def recommend_similar_items(
     seed_cast_names = {pid: name for pid, name in seed.cast}
     seed_kws = set(seed.keywords)
     seed_genres = set(seed.genres)
+    seed_lists = set(seed.lists)
 
     # Shortlist top candidates with NumPy before detailed Python explanation scoring
     if len(fspace.items) > 1500:
@@ -190,7 +243,7 @@ def recommend_similar_items(
             )
             fast_sim = np.where(type_mask, fast_sim, -1.0)
         fast_sim[seed_idx] = -1.0
-        top_k = min(len(fspace.items), 1500)
+        top_k = min(len(fspace.items), 2500 if availability != "any" else 1500)
         top_part = np.argpartition(fast_sim, -top_k)[-top_k:]
         extra = {
             fspace.key_to_index[k]
@@ -200,6 +253,15 @@ def recommend_similar_items(
         candidate_indices = list(set(top_part.tolist()) | extra)
     else:
         candidate_indices = list(range(len(fspace.items)))
+
+    avail_set: set[tuple[str, int]] | None = None
+    if region and availability in {"region_any", "region_flatrate"}:
+        avail_set = _load_region_available_keys(
+            connection,
+            [fspace.items[i].media_key for i in candidate_indices],
+            region,
+            flatrate_only=(availability == "region_flatrate"),
+        )
 
     candidates: list[tuple[float, int, str]] = []
     for idx in candidate_indices:
@@ -211,6 +273,8 @@ def recommend_similar_items(
         if cand.adult:
             continue
         if not cand.ds_eligible:
+            continue
+        if avail_set is not None and cand.media_key not in avail_set:
             continue
         if (
             not include_same_collection
@@ -225,9 +289,11 @@ def recommend_similar_items(
         shared_cast = seed_cast & cand_cast
         shared_kws = [kw for kw in cand.keywords if kw in seed_kws]
         shared_genres = [g for g in cand.genres if g in seed_genres and g != "Drama"]
+        shared_lists_cnt = len(seed_lists & set(cand.lists)) if seed_lists and cand.lists else 0
 
         people_score = min(1.0, len(shared_dirs) * 0.70 + len(shared_cast) * 0.30)
         graph_score = edge_bonuses.get(cand.media_key, 0.0)
+        list_bonus = min(0.08, shared_lists_cnt * 0.025)
         quality_norm = min(1.0, max(0.0, (cand.weighted_rating - 5.2) / 3.8))
         lang_bonus = 0.04 if cand.original_language == seed.original_language else 0.0
         col_bonus = (
@@ -239,11 +305,12 @@ def recommend_similar_items(
         )
 
         hybrid = (
-            0.46 * float(max(0.0, dense_sims[idx]))
+            0.44 * float(max(0.0, dense_sims[idx]))
             + 0.24 * float(max(0.0, tag_sims[idx]))
             + 0.12 * people_score
             + 0.11 * graph_score
             + 0.07 * quality_norm
+            + list_bonus
             + lang_bonus
             + col_bonus
         )
@@ -256,7 +323,9 @@ def recommend_similar_items(
             cname = seed_cast_names[next(iter(shared_cast))]
             reasons.append(f"Co-stars {cname}")
 
-        if shared_kws:
+        if shared_lists_cnt >= 2:
+            reasons.append(f"co-listed in {shared_lists_cnt} curated lists")
+        elif shared_kws:
             reasons.append(f"themes: {', '.join(shared_kws[:3])}")
         elif shared_genres:
             reasons.append(f"{' × '.join(shared_genres[:2])} DNA")
@@ -274,18 +343,27 @@ def recommend_similar_items(
     candidates.sort(key=lambda x: x[0], reverse=True)
     top_slice = candidates[: max(1, int(limit))]
     peak = top_slice[0][0] if top_slice else 1.0
+    provider_map = (
+        _load_region_providers(
+            connection, [fspace.items[idx].media_key for _, idx, _ in top_slice], region
+        )
+        if region
+        else {}
+    )
 
     cards = []
     for raw_score, idx, reason in top_slice:
         rel = raw_score / max(0.45, peak)
         pct = int(round(58 + min(40.0, rel * 39.0)))
+        it = fspace.items[idx]
         cards.append(
             _serialize_catalog_card(
-                fspace.items[idx],
+                it,
                 match_percent=pct,
                 match_badge=f"{pct}% Similarity",
                 match_reason=reason,
                 raw_score=raw_score,
+                providers=provider_map.get(it.media_key),
             )
         )
 
@@ -601,7 +679,7 @@ def build_user_taste_profile(
     ]
 
     fspace = space or get_cached_feature_space(
-        connection, media_filter="all", ds_only=False, include_user_id=user_id
+        connection, media_filter="all", ds_only=True, include_user_id=user_id
     )
 
     # Enrich genre/language weights from catalog records for local-only interactions
@@ -828,10 +906,14 @@ def recommend_for_user(
     media_filter: str = "all",
     limit: int = 18,
     diversity_mmr: float = 0.22,
+    availability: str = "any",
+    region_override: str | None = None,
 ) -> dict[str, Any]:
     """Scenario 2: Personalized recommendations powered by Multi-Centroid User Taste Islands."""
     if mode not in {"discover", "watchlist", "lanes"}:
         raise ValueError("mode must be 'discover', 'watchlist', or 'lanes'")
+    if availability not in {"any", "region_any", "region_flatrate"}:
+        raise ValueError("availability must be 'any', 'region_any', or 'region_flatrate'")
 
     profile = build_user_taste_profile(connection, user_id=user_id)
     internal = profile.pop("_internal")
@@ -845,7 +927,7 @@ def recommend_for_user(
     lang_weights: Counter[str] = internal["lang_weights"]
     tracked_universe_parts: dict[tuple[str, int], str] = internal["tracked_universe_parts"]
 
-    region = profile["region"]
+    region = (region_override or profile["region"] or "US").upper()
     taste_islands = profile["tasteIslands"]
 
     fav_people_map = {p["personId"]: p for p in profile["favoritePeople"]}
@@ -929,7 +1011,7 @@ def recommend_for_user(
                 count=len(fspace.items),
             )
             fast_rank = np.where(type_mask, fast_rank, -1.0)
-        top_k = min(len(fspace.items), 2000)
+        top_k = min(len(fspace.items), 3500 if availability != "any" else 2000)
         top_part = np.argpartition(fast_rank, -top_k)[-top_k:]
         extra = {
             fspace.key_to_index[k]
@@ -940,6 +1022,16 @@ def recommend_for_user(
     else:
         candidate_indices = list(range(len(fspace.items)))
 
+    cand_keys = [fspace.items[i].media_key for i in candidate_indices]
+    region_flatrate_set = _load_region_available_keys(
+        connection, cand_keys, region, flatrate_only=True
+    )
+    region_any_set = (
+        _load_region_available_keys(connection, cand_keys, region, flatrate_only=False)
+        if availability == "region_any"
+        else region_flatrate_set
+    )
+
     scored_pool: list[dict[str, Any]] = []
     for idx in candidate_indices:
         cand = fspace.items[idx]
@@ -949,6 +1041,10 @@ def recommend_for_user(
         if cand.adult:
             continue
         if key in negative_keys:
+            continue
+        if availability == "region_flatrate" and key not in region_flatrate_set:
+            continue
+        if availability == "region_any" and key not in region_any_set:
             continue
 
         if mode == "watchlist":
@@ -1005,6 +1101,12 @@ def recommend_for_user(
         uni_bonus = 0.08 if uni_name else 0.0
         intent_bonus = min(0.10, float(intent_scores[idx]) * 0.25)
         neg_penalty = max(0.0, float(neg_sims[idx]) - 0.55) * 0.35
+        # Soft boosts from enriched signals (region streaming, awards, momentum, production trailers)
+        provider_bonus = 0.035 if key in region_flatrate_set else 0.0
+        award_bonus = 0.025 if cand.award_count > 0 else 0.0
+        momentum_bonus = 0.025 if cand.popularity_velocity >= 1.5 else 0.0
+        video_bonus = 0.015 if cand.video_count >= 3 else 0.0
+        extra_signal_bonus = provider_bonus + award_bonus + momentum_bonus + video_bonus
 
         if island_sims.shape[1] > 0:
             raw_score = (
@@ -1016,6 +1118,7 @@ def recommend_for_user(
                 + edge_bonus
                 + uni_bonus
                 + intent_bonus
+                + extra_signal_bonus
                 - neg_penalty
             )
         else:
@@ -1026,6 +1129,7 @@ def recommend_for_user(
                 + person_bonus
                 + uni_bonus
                 + intent_bonus
+                + extra_signal_bonus
             )
 
         island_info = (
@@ -1275,6 +1379,8 @@ def recommend_by_vibe_or_cluster(
     media_filter: str = "all",
     limit: int = 16,
     allow_adult: bool = False,
+    region: str | None = None,
+    availability: str = "any",
 ) -> dict[str, Any]:
     """Scenario 3: Natural-language concept/vibe search or thematic micro-cluster exploration."""
     fspace = get_cached_feature_space(connection, media_filter=media_filter, ds_only=True)
@@ -1303,11 +1409,35 @@ def recommend_by_vibe_or_cluster(
     q_lower = query.strip().lower()
     q_terms = [t for t in q_lower.split() if len(t) >= 3]
 
+    # Vectorized pre-filter for full-catalog 270k+ scale speed
+    if len(fspace.items) > 4000 and query.strip() and cluster_id is None:
+        top_k = min(len(fspace.items), 3000)
+        top_text = set(np.argpartition(text_scores, -top_k)[-top_k:].tolist())
+        # Also include exact title/keyword matches even if TF-IDF missed a rare term
+        for idx, it in enumerate(fspace.items):
+            if q_lower in it.title.lower():
+                top_text.add(idx)
+        scan_indices = list(top_text)
+    else:
+        scan_indices = list(range(len(fspace.items)))
+
+    avail_set: set[tuple[str, int]] | None = None
+    if region and availability in {"region_any", "region_flatrate"}:
+        avail_set = _load_region_available_keys(
+            connection,
+            [fspace.items[i].media_key for i in scan_indices],
+            region,
+            flatrate_only=(availability == "region_flatrate"),
+        )
+
     candidates: list[tuple[float, int, str]] = []
-    for idx, it in enumerate(fspace.items):
+    for idx in scan_indices:
+        it = fspace.items[idx]
         if it.adult:
             continue
         if cluster_id is not None and (cluster_members is None or it.media_key not in cluster_members):
+            continue
+        if avail_set is not None and it.media_key not in avail_set:
             continue
 
         t_sim = float(text_scores[idx])
@@ -1342,6 +1472,13 @@ def recommend_by_vibe_or_cluster(
     candidates.sort(key=lambda x: x[0], reverse=True)
     top = candidates[: max(1, int(limit))]
     peak = top[0][0] if top else 1.0
+    provider_map = (
+        _load_region_providers(
+            connection, [fspace.items[idx].media_key for _, idx, _ in top], region
+        )
+        if region
+        else {}
+    )
 
     cards = []
     for sc, idx, reason in top:
@@ -1355,6 +1492,7 @@ def recommend_by_vibe_or_cluster(
                 match_reason=reason,
                 raw_score=sc,
                 island_label=cluster_label_lookup.get(it.media_key),
+                providers=provider_map.get(it.media_key),
             )
         )
 

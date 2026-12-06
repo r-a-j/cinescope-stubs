@@ -57,6 +57,45 @@ def compute_weighted_rating(
     return round((v / (v + m)) * float(vote_average) + (m / (v + m)) * float(prior_mean), 4)
 
 
+def compute_blended_rating(
+    tmdb_average: float | None,
+    tmdb_votes: int | None,
+    imdb_average: float | None = None,
+    imdb_votes: int | None = None,
+    prior_mean: float = 6.7,
+    min_votes: float = 50.0,
+) -> float | None:
+    """Blend TMDB and IMDb ratings via vote-weighted Bayesian shrinkage."""
+    t_ok = (
+        tmdb_average is not None
+        and tmdb_votes is not None
+        and not isinstance(tmdb_average, bool)
+        and not isinstance(tmdb_votes, bool)
+        and tmdb_votes > 0
+        and math.isfinite(tmdb_average)
+    )
+    i_ok = (
+        imdb_average is not None
+        and imdb_votes is not None
+        and not isinstance(imdb_average, bool)
+        and not isinstance(imdb_votes, bool)
+        and imdb_votes > 0
+        and math.isfinite(imdb_average)
+    )
+    if not t_ok and not i_ok:
+        return None
+    if t_ok and not i_ok:
+        return compute_weighted_rating(tmdb_average, tmdb_votes, prior_mean, min_votes)
+    if i_ok and not t_ok:
+        return compute_weighted_rating(imdb_average, imdb_votes, prior_mean, min_votes)
+    # Weight IMDb votes (usually 10x larger) smoothly using log/sqrt dampening so TMDB still contributes
+    w_tmdb = float(tmdb_votes)
+    w_imdb = min(float(imdb_votes), max(float(tmdb_votes) * 4.0, 200.0))
+    combined_avg = (w_tmdb * float(tmdb_average) + w_imdb * float(imdb_average)) / (w_tmdb + w_imdb)
+    combined_votes = int(round(w_tmdb + w_imdb))
+    return compute_weighted_rating(combined_avg, combined_votes, prior_mean, min_votes)
+
+
 def evaluate_ds_eligibility(
     *,
     adult: bool | int | None,
@@ -68,8 +107,19 @@ def evaluate_ds_eligibility(
     tv_type: str | None = None,
     media_type: str | None = None,
     number_of_episodes: int | None = None,
+    imdb_votes: int | None = None,
+    popularity: float | None = None,
+    has_imdb: bool = False,
+    has_poster: bool = False,
+    genre_count: int | None = None,
+    credit_count: int | None = None,
 ) -> bool:
-    """Determine whether a catalog record has clean, sufficient signal for DS/clustering."""
+    """Determine whether a catalog record has clean, sufficient signal for DS/clustering.
+
+    Uses a multi-signal gate: passes hard content/status/synopsis checks plus either
+    TMDB votes >= min_votes, IMDb votes >= 25, or rich metadata completeness
+    (meaningful synopsis + discoverability/IMDb/poster + genres or credits).
+    """
     if bool(adult) or bool(video):
         return False
     if media_type == MediaType.MOVIE.value:
@@ -86,9 +136,36 @@ def evaluate_ds_eligibility(
         return False
     if not isinstance(overview, str) or not overview.strip():
         return False
-    if vote_count is None or isinstance(vote_count, bool) or vote_count < min_votes:
-        return False
-    return True
+
+    tmdb_v = (
+        vote_count
+        if isinstance(vote_count, int) and not isinstance(vote_count, bool)
+        else 0
+    )
+    if tmdb_v >= min_votes:
+        return True
+
+    imdb_v = (
+        imdb_votes
+        if isinstance(imdb_votes, int) and not isinstance(imdb_votes, bool)
+        else 0
+    )
+    if imdb_v >= 25:
+        return True
+
+    # Smart metadata-richness fallback for indie/regional/classic titles with low TMDB votes
+    overview_len = len(overview.strip())
+    pop = float(popularity) if isinstance(popularity, (int, float)) and not isinstance(popularity, bool) else 0.0
+    g_cnt = int(genre_count) if isinstance(genre_count, int) else 0
+    c_cnt = int(credit_count) if isinstance(credit_count, int) else 0
+    if (
+        overview_len >= 40
+        and (tmdb_v >= 1 or pop >= 1.5 or imdb_v >= 10)
+        and (has_imdb or has_poster)
+        and (g_cnt >= 1 or c_cnt >= 3)
+    ):
+        return True
+    return False
 
 
 def _require_aware_datetime(value: datetime, field_name: str) -> None:

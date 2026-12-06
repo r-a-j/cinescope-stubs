@@ -291,17 +291,15 @@
                   <button id="clear-backup-btn" class="secondary-button" type="button" hidden>Clear backup ✕</button>
                 </div>
               </div>
-              <div id="user-stats-strip" class="user-stats-strip"></div>
-              <div class="user-dna-section">
+              <div id="user-stats-strip" class="user-stats-strip" hidden></div>
+              <div id="user-dna-section" class="user-dna-section" hidden>
                 <div class="section-mini-head">
-                  <strong>USER TASTE CLUSTERS</strong>
+                  <strong>PERSONAL TASTE ISLANDS</strong>
                   <small id="islands-subtitle">Distinct taste groups derived from watched, completed TV, and high-intent selections</small>
                 </div>
-                <div id="taste-islands-grid" class="taste-islands-grid">
-                  <div class="empty-inline">No backup JSON selected. Upload your CineScope backup to analyze your watch history and build taste clusters.</div>
-                </div>
+                <div id="taste-islands-grid" class="taste-islands-grid"></div>
               </div>
-              <details class="user-extras-drawer">
+              <details id="user-extras-drawer" class="user-extras-drawer" hidden>
                 <summary>Inspect Favorite Artists, Tracked Universes, TV Episode Completion &amp; Languages</summary>
                 <div id="user-extras-body" class="user-extras-body"></div>
               </details>
@@ -366,6 +364,11 @@
                     <option value="all" selected>Movies &amp; TV</option>
                     <option value="movie">Movies only</option>
                     <option value="tv">TV Series only</option>
+                  </select>
+                  <select id="rec-availability-filter" aria-label="Regional streaming availability filter">
+                    <option value="any" selected>All availability</option>
+                    <option value="region_any">Available in my region</option>
+                    <option value="region_flatrate">Streaming (Flatrate / Free)</option>
                   </select>
                   <button id="run-recommender-btn" class="primary-button compact-primary" type="button">Run recommendations <span>✦</span></button>
                 </div>
@@ -433,20 +436,40 @@
                     <label class="option-field">
                       <span>TARGET SCOPE</span>
                       <select id="batch-preset" aria-label="Extraction scope">
-                        <option value="all_media" selected>All TV &amp; Movies · Full Export (No limit)</option>
-                        <option value="all_movies">All Movies · Full Export (No limit)</option>
-                        <option value="all_tv">All TV Series · Full Export (No limit)</option>
-                        <option value="hydrate_library">CineScope Library · Enrich all missing user Movies &amp; TV</option>
-                        <option value="retry_failed">Recovery · Retry all failed Movies &amp; TV records</option>
+                        <optgroup label="Core TMDB Catalog">
+                          <option value="all_media" selected>All TV &amp; Movies · Full Export (No limit)</option>
+                          <option value="all_movies">All Movies · Full Export (No limit)</option>
+                          <option value="all_tv">All TV Series · Full Export (No limit)</option>
+                          <option value="hydrate_library">CineScope Library · Enrich all missing user Movies &amp; TV</option>
+                          <option value="retry_failed">Recovery · Retry all failed Movies &amp; TV records</option>
+                        </optgroup>
+                        <optgroup label="Raw JSON Archive &amp; Local Indexing">
+                          <option value="backfill_raw_payloads">Backfill · Missing raw JSON (~1.15M Movies &amp; TV)</option>
+                          <option value="refresh_all_raw_payloads">Full Refresh · All Movies &amp; TV raw JSON + lists/translations/images</option>
+                          <option value="reindex_raw_payloads">Local Re-Index · Extract lists/translations/images/credits from Raw JSON (0 API calls)</option>
+                        </optgroup>
+                        <optgroup label="Deep TMDB Mining (Resumable)">
+                          <option value="deep_pages">Deep Pages 2-5 · Paginated TMDB Lists, Reviews &amp; Recommendations</option>
+                          <option value="mine_collections">Collections · Full franchise overviews &amp; parts (~10.2k)</option>
+                          <option value="mine_tv_seasons">TV Seasons &amp; Episodes · Episode ratings, air dates &amp; guest stars</option>
+                          <option value="mine_people">People Biographies · Dates, birthplace &amp; IMDb IDs (favorites + popular)</option>
+                        </optgroup>
+                        <optgroup label="External &amp; Derived Signals (Resumable)">
+                          <option value="sync_imdb">IMDb Public Ratings · Download title.ratings.tsv.gz &amp; upgrade DS eligibility</option>
+                          <option value="mine_wikidata">Wikidata Claims · Awards, nominations, movements &amp; RT/Letterboxd IDs</option>
+                          <option value="compute_momentum">Popularity Momentum · Compute 1d/7d velocity from local daily exports (0 API calls)</option>
+                        </optgroup>
                       </select>
                     </label>
                     <div class="option-grid-2">
                       <label class="option-field">
                         <span>PACING</span>
                         <select id="rps-select" aria-label="Requests per second">
-                          <option value="5">5 requests/sec — conservative</option>
-                          <option value="15" selected>15 requests/sec — standard</option>
-                          <option value="25">25 requests/sec — high</option>
+                          <option value="5">5 req/s (Conservative · 4 workers)</option>
+                          <option value="15">15 req/s (Standard · 8 workers)</option>
+                          <option value="25" selected>25 req/s (Fast · 12 workers)</option>
+                          <option value="35">35 req/s (Turbo · 16 workers)</option>
+                          <option value="40">40 req/s (Max TMDB Safe · 16 workers)</option>
                         </select>
                       </label>
                       <label class="option-field">
@@ -467,6 +490,13 @@
                   <div class="integrity-copy">
                     <strong>DATA INTEGRITY &amp; FAILED RECOVERY</strong>
                     <span id="integrity-summary">Checking SQLite WAL, foreign keys, stranded fetches &amp; failed records…</span>
+                    <div id="heal-progress-wrap" class="heal-progress-wrap" hidden>
+                      <div class="heal-progress-head">
+                        <span id="heal-progress-label">Starting verification…</span>
+                        <strong id="heal-progress-percent">0%</strong>
+                      </div>
+                      <progress id="heal-progress-bar" class="track-bar track-bar-library" max="100" value="0" aria-label="Database verification progress"></progress>
+                    </div>
                   </div>
                   <div class="integrity-actions">
                     <button id="retry-failed-btn" class="secondary-button mini-btn" type="button" disabled>Retry failed (0) ↻</button>
@@ -474,10 +504,26 @@
                     <button id="heal-db-btn" class="secondary-button mini-btn" type="button">Verify &amp; heal DB ✓</button>
                   </div>
                 </div>
+                <div class="mining-hub-wrap">
+                  <div class="section-mini-head">
+                    <strong>DEEP MINING &amp; ENRICHMENT HUB (STOP / RESUME ANYTIME)</strong>
+                    <button id="refresh-mining-hub-btn" class="secondary-button mini-btn" type="button">Refresh stats <span>↻</span></button>
+                  </div>
+                  <div id="mining-hub-grid" class="mining-hub-grid">
+                    <div class="empty-inline">Loading deep mining coverage…</div>
+                  </div>
+                </div>
                 <div class="exports-hub-wrap">
                   <div class="section-mini-head">
-                    <strong>ALL 7 TMDB DAILY EXPORTS (/p/exports)</strong>
+                    <strong>TMDB DAILY EXPORTS (7 ENTITIES)</strong>
                     <button id="sync-all-exports-btn" class="secondary-button mini-btn" type="button">Sync all 7 daily exports <span>↻</span></button>
+                  </div>
+                  <div id="exports-sync-progress" class="exports-sync-progress" role="status" aria-live="polite" hidden>
+                    <div class="exports-sync-head">
+                      <span id="exports-sync-phase-label">Preparing export sync…</span>
+                      <strong id="exports-sync-percent">0%</strong>
+                    </div>
+                    <progress id="exports-sync-bar" class="track-bar track-bar-tv" max="100" value="0" aria-label="TMDB daily exports sync progress"></progress>
                   </div>
                   <div id="exports-hub-grid" class="exports-hub-grid"></div>
                 </div>
@@ -486,7 +532,7 @@
                   <ul id="ingestion-error-list"></ul>
                 </div>
               </div>
-              <p class="privacy-note"><span>●</span> Runs on localhost · popularity-prioritized · 18+ adult content excluded · no token sent to browser</p>
+              <p class="privacy-note"><span>●</span> Runs on localhost · popularity-prioritized · policy-filtered · no token sent to browser</p>
             </section>
 
             <section id="run-logs" class="panel logs-panel">
@@ -504,6 +550,15 @@
                   <option value="tmdb_enrichment">TMDB enrichment</option>
                   <option value="library_hydration">Library hydration</option>
                   <option value="retry_failed">Failed retries</option>
+                  <option value="raw_payload_backfill">Raw JSON backfill</option>
+                  <option value="local_reindex">Local raw JSON re-index</option>
+                  <option value="deep_pages">Deep pages (2-5)</option>
+                  <option value="imdb_sync">IMDb ratings sync</option>
+                  <option value="wikidata_mining">Wikidata awards mining</option>
+                  <option value="collection_mining">Collections mining</option>
+                  <option value="people_mining">People biographies mining</option>
+                  <option value="tv_seasons_mining">TV seasons &amp; episodes</option>
+                  <option value="momentum_compute">Popularity momentum</option>
                   <option value="cinescope_import">CineScope imports</option>
                   <option value="clustering">UMAP clustering</option>
                   <option value="diagnostics">DB integrity checks</option>
@@ -607,6 +662,33 @@
                 <button id="changes-previous-page" class="page-button" type="button" aria-label="Previous changes page" disabled>←</button>
                 <button id="changes-next-page" class="page-button" type="button" aria-label="Next changes page" disabled>→</button>
               </div>
+            </div>
+          </div>
+        </dialog>
+
+        <dialog id="heal-confirm-dialog" class="changes-dialog heal-confirm-dialog" aria-labelledby="heal-confirm-heading">
+          <div class="changes-content heal-confirm-content">
+            <div class="changes-heading">
+              <div>
+                <div class="eyebrow">DEEP DATABASE CHECK</div>
+                <h2 id="heal-confirm-heading">Verify &amp; heal SQLite catalog?</h2>
+              </div>
+              <button id="close-heal-confirm" class="icon-button" type="button" aria-label="Close confirmation">×</button>
+            </div>
+            <p class="heal-confirm-copy">
+              This runs a full 6-step integrity pass across your catalog: reconciling <code>ingestion_state</code>, recounting 30+ tables, and running SQLite <code>PRAGMA quick_check(1)</code> + <code>PRAGMA foreign_key_check</code> across all rows.
+            </p>
+            <div class="heal-estimate-box">
+              <span>ESTIMATED DURATION</span>
+              <strong id="heal-estimate-time">Calculating…</strong>
+              <small id="heal-estimate-note">Runs in the background — you can continue browsing while it completes.</small>
+            </div>
+            <div class="heal-confirm-actions">
+              <button id="cancel-heal-btn" class="secondary-button" type="button">Cancel</button>
+              <button id="confirm-heal-btn" class="primary-button compact-primary" type="button">Start verification ✓</button>
+            </div>
+          </div>
+        </dialog>
             </div>
           </div>
         </dialog>

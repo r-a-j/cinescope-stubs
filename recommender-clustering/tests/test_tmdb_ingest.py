@@ -25,8 +25,10 @@ from recommender_clustering.tmdb_ingest import (
     IngestionStopped,
     TmdbApiError,
     TmdbClient,
+    backfill_missing_raw_payloads,
     ingest_export,
     ingestion_status_for_http_error,
+    is_non_retryable_payload_error,
     iter_movie_ids,
     iter_movie_records,
     hydrate_user_library,
@@ -650,6 +652,12 @@ class IngestionStatusTests(unittest.TestCase):
                 self.assertEqual(ingestion_status_for_http_error(status_code), "rejected")
         self.assertEqual(ingestion_status_for_http_error(404), "not_found")
 
+    def test_missing_title_or_name_payload_error_is_non_retryable(self) -> None:
+        self.assertTrue(is_non_retryable_payload_error(ValueError("TMDB movie 269317 has no title")))
+        self.assertTrue(is_non_retryable_payload_error(ValueError("TMDB TV series 42 has no name")))
+        self.assertFalse(is_non_retryable_payload_error(ValueError("Some other value error")))
+        self.assertFalse(is_non_retryable_payload_error(RuntimeError("TMDB movie 269317 has no title")))
+
     def test_not_found_is_rechecked_on_a_later_full_run(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             export_path = Path(temp_dir) / "ids.json"
@@ -745,6 +753,7 @@ class IngestionStatusTests(unittest.TestCase):
                     strategy="popularity",
                     min_popularity=1.0,
                     exclude_video=True,
+                    max_workers=1,
                 )
 
             self.assertEqual(result, (2, 2, 0))
@@ -776,6 +785,143 @@ class IngestionStatusTests(unittest.TestCase):
             try:
                 self.assertEqual(store.get_status(101), "failed")
                 self.assertIsNone(store.get_status(102))
+            finally:
+                store.close()
+
+    def test_parallel_ingest_enriches_concurrently_without_stranding_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            export_path = Path(temp_dir) / "ids.json"
+            database_path = Path(temp_dir) / "catalog.sqlite3"
+            ids = list(range(100, 124))
+            export_path.write_text(
+                "".join(json.dumps({"id": tid, "popularity": 1000 - tid}) + "\n" for tid in ids),
+                encoding="utf-8",
+            )
+            active = 0
+            max_active = 0
+            lock = threading.Lock()
+
+            def fake_fetch(_self: object, tmdb_id: int, _lang: str = "en-US") -> dict[str, object]:
+                nonlocal active, max_active
+                with lock:
+                    active += 1
+                    if active > max_active:
+                        max_active = active
+                try:
+                    threading.Event().wait(0.03)
+                    return {**movie_payload(), "id": tmdb_id, "title": f"Parallel {tmdb_id}"}
+                finally:
+                    with lock:
+                        active -= 1
+
+            with patch(
+                "recommender_clustering.tmdb_ingest.TmdbClient.fetch_movie",
+                new=fake_fetch,
+            ):
+                processed, stored, not_found = ingest_export(
+                    export_path,
+                    database_path,
+                    "not-a-real-test-token",
+                    None,
+                    "en-US",
+                    requests_per_second=40,
+                    stop_on_error=False,
+                    max_workers=8,
+                )
+
+            self.assertEqual((processed, stored, not_found), (24, 24, 0))
+            self.assertGreater(max_active, 1)
+
+            store = CatalogStore(database_path)
+            try:
+                cnt = store.connection.execute(
+                    "SELECT COUNT(*) FROM media_catalog WHERE media_type = 'movie'"
+                ).fetchone()[0]
+                fetching_cnt = store.connection.execute(
+                    "SELECT COUNT(*) FROM ingestion_state WHERE status = 'fetching'"
+                ).fetchone()[0]
+            finally:
+                store.close()
+            self.assertEqual(cnt, 24)
+            self.assertEqual(fetching_cnt, 0)
+
+    def test_raw_payload_stored_for_non_ds_and_backfilled_when_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            database_path = Path(temp_dir) / "catalog.sqlite3"
+            store = CatalogStore(database_path)
+            try:
+                # Non-DS-eligible movie (vote_count=0, no overview) should still store raw JSON
+                store.store_movie(
+                    {
+                        "id": 501,
+                        "title": "Obscure Short",
+                        "overview": "",
+                        "vote_count": 0,
+                        "vote_average": 0.0,
+                        "popularity": 0.4,
+                        "status": "Released",
+                        "adult": False,
+                        "video": False,
+                    }
+                )
+                # Non-DS-eligible TV series should also store raw JSON
+                store.store_tv(
+                    {
+                        "id": 601,
+                        "name": "Obscure Series",
+                        "overview": "",
+                        "vote_count": 0,
+                        "vote_average": 0.0,
+                        "popularity": 0.3,
+                        "status": "Ended",
+                        "adult": False,
+                        "number_of_episodes": 2,
+                    }
+                )
+                raw_cnt = store.connection.execute(
+                    "SELECT COUNT(*) FROM media_raw_payloads"
+                ).fetchone()[0]
+                self.assertEqual(raw_cnt, 2)
+
+                # Simulate legacy DB state where raw payload was omitted for movie 501
+                store.connection.execute(
+                    "DELETE FROM media_raw_payloads WHERE media_type = 'movie' AND tmdb_id = 501"
+                )
+                store.connection.commit()
+                missing = store.select_missing_raw_payload_items()
+                self.assertEqual(missing, [("movie", 501)])
+            finally:
+                store.close()
+
+            def fake_fetch_movie(
+                _self: TmdbClient, tmdb_id: int, _language: str = "en-US"
+            ) -> dict[str, object]:
+                return {
+                    "id": tmdb_id,
+                    "title": "Obscure Short",
+                    "overview": "",
+                    "vote_count": 0,
+                    "vote_average": 0.0,
+                    "popularity": 0.4,
+                    "status": "Released",
+                    "adult": False,
+                    "video": False,
+                }
+
+            with patch.object(TmdbClient, "fetch_movie", fake_fetch_movie):
+                stats = backfill_missing_raw_payloads(
+                    database_path,
+                    "not-a-real-test-token",
+                    requests_per_second=20,
+                )
+
+            self.assertEqual(stats["processed"], 1)
+            self.assertEqual(stats["storedMovies"], 1)
+            self.assertEqual(stats["failed"], 0)
+
+            store = CatalogStore(database_path)
+            try:
+                self.assertEqual(store.select_missing_raw_payload_items(), [])
             finally:
                 store.close()
 

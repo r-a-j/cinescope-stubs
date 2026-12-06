@@ -1045,6 +1045,17 @@ class Phase2DashboardEndpointsTests(unittest.TestCase):
         failed_ids = {r["tmdb_id"] for r in recovery_view["results"]}  # type: ignore[index]
         self.assertEqual(failed_ids, {77002, 77004})
 
+        # Also inspect rejected records via /api/changes?scope=recovery&kind=rejected_records
+        store = CatalogStore(self.db_path)
+        try:
+            store.mark_status(77005, "rejected", "Filtered 18+ adult content", media_type="movie")
+        finally:
+            store.close()
+        rejected_view = self.get_json("/api/changes?scope=recovery&kind=rejected_records")
+        rejected_ids = {r["tmdb_id"] for r in rejected_view["results"]}  # type: ignore[index]
+        self.assertEqual(rejected_ids, {77005})
+        self.assertIn("Excluded by content policy", rejected_view["results"][0]["title"])  # type: ignore[index]
+
         # Now recover both failed records using retry_failed_records
         from recommender_clustering.tmdb_ingest import retry_failed_records
 
@@ -1075,6 +1086,20 @@ class Phase2DashboardEndpointsTests(unittest.TestCase):
         self.assertEqual(stats["failed"], 0)
         diag_after = self.get_json("/api/diagnostics")
         self.assertEqual(diag_after["failedRetryable"], 0)
+
+        # Async heal endpoint returns 202 and completes with healStatus in /api/diagnostics
+        code, async_start = self.post_json("/api/diagnostics/heal", {"async": True})
+        self.assertEqual(code, 202)
+        self.assertIn(async_start["status"], {"running", "completed"})  # type: ignore[index]
+        for _ in range(40):
+            polled = self.get_json("/api/diagnostics")
+            hs = polled.get("healStatus", {})  # type: ignore[union-attr]
+            if hs.get("status") == "completed":
+                break
+            import time
+            time.sleep(0.05)
+        self.assertEqual(polled["healStatus"]["status"], "completed")  # type: ignore[index]
+        self.assertEqual(polled["healStatus"]["percent"], 100)  # type: ignore[index]
 
     def test_network_outage_circuit_breaker_and_concurrent_cluster_recompute(self) -> None:
         from recommender_clustering.tmdb_ingest import ingest_export

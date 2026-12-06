@@ -1,5 +1,6 @@
 import argparse
 import gzip
+import io
 import json
 import os
 import re
@@ -7,9 +8,10 @@ import sqlite3
 import sys
 import threading
 import time
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from http.client import HTTPException
+from http.client import HTTPException, HTTPSConnection
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 from urllib.error import HTTPError, URLError
@@ -27,15 +29,25 @@ DEFAULT_EXPORT = PROJECT_ROOT / "movie_ids_11_26_2026.json" / "movie_ids_11_26_2
 DEFAULT_ENV_FILE = PROJECT_ROOT.parents[1] / "cinescope" / "cinescope-api" / ".env.local"
 APPEND_TO_RESPONSE = (
     "credits,keywords,release_dates,external_ids,"
-    "recommendations,similar,alternative_titles,watch/providers,videos,reviews"
+    "recommendations,similar,alternative_titles,watch/providers,videos,reviews,"
+    "lists,translations,images"
 )
 TV_APPEND_TO_RESPONSE = (
     "aggregate_credits,credits,keywords,content_ratings,external_ids,"
-    "recommendations,similar,alternative_titles,watch/providers,videos,reviews"
+    "recommendations,similar,alternative_titles,watch/providers,videos,reviews,"
+    "lists,translations,images"
 )
 RETRYABLE_HTTP_STATUSES = frozenset({408, 425, 429})
 MAX_CONSECUTIVE_TRANSPORT_FAILURES = 5
+MAX_CONCURRENT_WORKERS = 16
 USER_AGENT = "CineScopeRecommenderResearch/0.2"
+
+
+def recommend_worker_count(requests_per_second: float, *, stop_on_error: bool = False) -> int:
+    """Choose concurrent HTTP worker count based on pacing (tuned for multi-core + keep-alive)."""
+    if stop_on_error:
+        return 1
+    return min(MAX_CONCURRENT_WORKERS, max(4, int(round(requests_per_second * 0.5))))
 
 
 class TmdbApiError(RuntimeError):
@@ -56,6 +68,14 @@ def ingestion_status_for_http_error(status_code: int) -> str:
     if 400 <= status_code < 500:
         return "rejected"
     return "failed"
+
+
+def is_non_retryable_payload_error(error: Exception) -> bool:
+    """Return True when a TMDB payload is structurally incomplete rather than a transient error."""
+    if not isinstance(error, ValueError):
+        return False
+    msg = str(error)
+    return "has no title" in msg or "has no name" in msg
 
 
 def load_access_token(env_file: Path | None) -> str:
@@ -191,6 +211,69 @@ class TmdbClient:
         self.stop_event = stop_event
         self.retry_callback = retry_callback
         self.last_request_started: float | None = None
+        self._rate_lock = threading.Lock()
+        self._backoff_until: float = 0.0
+        self._thread_local = threading.local()
+        self._connections_lock = threading.Lock()
+        self._connections: list[HTTPSConnection] = []
+        self._use_keepalive = opener is urlopen
+
+    def close(self) -> None:
+        with self._connections_lock:
+            for conn in self._connections:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+            self._connections.clear()
+
+    def _get_keepalive_connection(self) -> HTTPSConnection:
+        conn = getattr(self._thread_local, "conn", None)
+        if conn is None:
+            conn = HTTPSConnection("api.themoviedb.org", timeout=self.timeout_seconds)
+            self._thread_local.conn = conn
+            with self._connections_lock:
+                self._connections.append(conn)
+        return conn
+
+    def _reset_keepalive_connection(self) -> None:
+        conn = getattr(self._thread_local, "conn", None)
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+            self._thread_local.conn = None
+
+    def _fetch_via_keepalive(self, path_and_query: str, url: str) -> dict[str, Any]:
+        conn = self._get_keepalive_connection()
+        headers = {
+            "Authorization": f"Bearer {self.access_token}",
+            "Accept": "application/json",
+            "Accept-Encoding": "gzip",
+            "Connection": "keep-alive",
+            "User-Agent": USER_AGENT,
+        }
+        try:
+            conn.request("GET", path_and_query, headers=headers)
+            response = conn.getresponse()
+            raw_body = response.read()
+        except (HTTPException, OSError):
+            self._reset_keepalive_connection()
+            raise
+
+        if response.status >= 400:
+            raise HTTPError(
+                url,
+                response.status,
+                response.reason or "",
+                response.headers,
+                io.BytesIO(raw_body),
+            )
+
+        if (response.getheader("Content-Encoding") or "").lower() == "gzip":
+            raw_body = gzip.decompress(raw_body)
+        return json.loads(raw_body.decode("utf-8"))
 
     def fetch_movie(self, tmdb_id: int, language: str = "en-US") -> dict[str, Any] | None:
         return self._fetch_entity(
@@ -205,6 +288,46 @@ class TmdbClient:
     def fetch_collection(self, collection_id: int, language: str = "en-US") -> dict[str, Any] | None:
         return self._fetch_entity("collection", collection_id, language=language)
 
+    def fetch_person(self, person_id: int, language: str = "en-US") -> dict[str, Any] | None:
+        return self._fetch_entity("person", person_id, language=language)
+
+    def fetch_tv_season(
+        self, tmdb_id: int, season_number: int, language: str = "en-US"
+    ) -> dict[str, Any] | None:
+        if isinstance(tmdb_id, bool) or not isinstance(tmdb_id, int) or tmdb_id <= 0:
+            raise ValueError("tmdb_id must be a positive integer")
+        if isinstance(season_number, bool) or not isinstance(season_number, int) or season_number < 0:
+            raise ValueError("season_number must be a non-negative integer")
+        return self._fetch_path(
+            f"/3/tv/{tmdb_id}/season/{season_number}",
+            {"language": language},
+            entity_label="tv",
+            entity_id=tmdb_id,
+        )
+
+    def fetch_subresource_page(
+        self,
+        media_type: str,
+        tmdb_id: int,
+        subresource: str,
+        page: int,
+        language: str = "en-US",
+    ) -> dict[str, Any] | None:
+        if media_type not in {"movie", "tv"}:
+            raise ValueError("media_type must be 'movie' or 'tv'")
+        if subresource not in {"lists", "reviews", "recommendations", "similar"}:
+            raise ValueError("Unsupported subresource")
+        if isinstance(tmdb_id, bool) or not isinstance(tmdb_id, int) or tmdb_id <= 0:
+            raise ValueError("tmdb_id must be a positive integer")
+        if isinstance(page, bool) or not isinstance(page, int) or page < 1:
+            raise ValueError("page must be a positive integer")
+        return self._fetch_path(
+            f"/3/{media_type}/{tmdb_id}/{subresource}",
+            {"language": language, "page": str(page)},
+            entity_label=media_type,
+            entity_id=tmdb_id,
+        )
+
     def _fetch_entity(
         self,
         entity_path: str,
@@ -218,9 +341,26 @@ class TmdbClient:
         params: dict[str, str] = {"language": language}
         if append_to_response:
             params["append_to_response"] = append_to_response
+        return self._fetch_path(
+            f"/3/{entity_path}/{tmdb_id}",
+            params,
+            entity_label=entity_path,
+            entity_id=tmdb_id,
+        )
+
+    def _fetch_path(
+        self,
+        api_path: str,
+        params: dict[str, str],
+        *,
+        entity_label: str,
+        entity_id: int,
+    ) -> dict[str, Any] | None:
         query = urlencode(params)
-        request = Request(
-            f"https://api.themoviedb.org/3/{entity_path}/{tmdb_id}?{query}",
+        path_and_query = f"{api_path}?{query}" if query else api_path
+        url = f"https://api.themoviedb.org{path_and_query}"
+        request = None if self._use_keepalive else Request(
+            url,
             headers={
                 "Authorization": f"Bearer {self.access_token}",
                 "Accept": "application/json",
@@ -232,11 +372,15 @@ class TmdbClient:
             self._raise_if_stopped()
             self._wait_for_request_slot()
             try:
-                with self.opener(request, timeout=self.timeout_seconds) as response:
-                    payload = json.loads(response.read().decode("utf-8"))
+                if self._use_keepalive:
+                    payload = self._fetch_via_keepalive(path_and_query, url)
+                else:
+                    assert request is not None
+                    with self.opener(request, timeout=self.timeout_seconds) as response:
+                        payload = json.loads(response.read().decode("utf-8"))
                 if not isinstance(payload, dict):
                     raise ValueError(
-                        f"TMDB {entity_path} {tmdb_id} response was not a JSON object"
+                        f"TMDB {entity_label} {entity_id} response was not a JSON object"
                     )
                 return payload
             except HTTPError as error:
@@ -250,7 +394,9 @@ class TmdbClient:
                             else None
                         )
                         delay = header_retry if header_retry is not None else min(2**attempt, 60)
-                        self._report_retry(tmdb_id, str(error), attempt, delay, entity_path)
+                        if error.code in {429, 503}:
+                            self._push_global_backoff(delay)
+                        self._report_retry(entity_id, str(error), attempt, delay, entity_label)
                         self._wait(delay)
                         continue
                 raise TmdbApiError(error.code, error.reason) from error
@@ -264,21 +410,37 @@ class TmdbClient:
             ) as error:
                 if attempt >= self.max_retries:
                     raise RuntimeError(
-                        f"TMDB request for {entity_path} {tmdb_id} failed after "
+                        f"TMDB request for {entity_label} {entity_id} failed after "
                         f"{self.max_retries + 1} attempts: {error}"
                     ) from error
                 delay = min(2**attempt, 60)
-                self._report_retry(tmdb_id, str(error), attempt, delay, entity_path)
+                self._report_retry(entity_id, str(error), attempt, delay, entity_label)
                 self._wait(delay)
         raise RuntimeError("TMDB retry loop exited unexpectedly")
 
+    def _push_global_backoff(self, delay: float) -> None:
+        if delay <= 0:
+            return
+        with self._rate_lock:
+            target = self.clock() + delay
+            if target > self._backoff_until:
+                self._backoff_until = target
+            if self.last_request_started is None or target > self.last_request_started:
+                self.last_request_started = target
+
     def _wait_for_request_slot(self) -> None:
-        now = self.clock()
-        if self.last_request_started is not None:
-            wait = self.request_interval - (now - self.last_request_started)
-            if wait > 0:
-                self._wait(wait)
-        self.last_request_started = self.clock()
+        with self._rate_lock:
+            now = self.clock()
+            next_allowed = (
+                self.last_request_started + self.request_interval
+                if self.last_request_started is not None
+                else now
+            )
+            slot = max(now, next_allowed, self._backoff_until)
+            self.last_request_started = slot
+        wait_seconds = slot - now
+        if wait_seconds > 0:
+            self._wait(wait_seconds)
 
     def _raise_if_stopped(self) -> None:
         if self.stop_event is not None and self.stop_event.is_set():
@@ -344,6 +506,7 @@ def ingest_export(
     media_type: str = "movie",
     db_write_lock: threading.Lock | None = None,
     stats_out: dict[str, int] | None = None,
+    max_workers: int | None = None,
 ) -> tuple[int, int, int]:
     if limit is not None and limit <= 0:
         raise ValueError("limit must be positive")
@@ -373,12 +536,136 @@ def ingest_export(
     processed = succeeded = not_found = failed_count = rejected_count = 0
     consecutive_transport_failures = 0
     entity_label = "TV series" if media_type == "tv" else "Movie"
+    workers = (
+        max(1, int(max_workers))
+        if max_workers is not None
+        else recommend_worker_count(requests_per_second, stop_on_error=stop_on_error)
+    )
+    if limit is not None and limit < workers:
+        workers = max(1, limit)
 
     def report_progress(tmdb_id: int) -> None:
         if succeeded + not_found > processed:
             raise RuntimeError("Ingestion progress exceeds the number of attempted records")
         if progress_callback is not None:
             progress_callback(processed, succeeded, not_found, tmdb_id)
+
+    def fetch_payload(tmdb_id: int) -> dict[str, Any] | None:
+        return (
+            client.fetch_tv(tmdb_id, language)
+            if media_type == "tv"
+            else client.fetch_movie(tmdb_id, language)
+        )
+
+    def handle_outcome(tmdb_id: int, outcome: tuple[str, Any]) -> None:
+        nonlocal processed, succeeded, not_found, failed_count, rejected_count, consecutive_transport_failures
+        kind, value = outcome
+        if kind == "stopped":
+            return
+        processed += 1
+        if kind == "api_error":
+            error: TmdbApiError = value
+            consecutive_transport_failures = 0
+            status = ingestion_status_for_http_error(error.status)
+            store.mark_status(tmdb_id, status, str(error), media_type=media_type)
+            if status == "rejected":
+                rejected_count += 1
+            elif status == "not_found":
+                not_found += 1
+            else:
+                failed_count += 1
+            print(f"{media_type}:{tmdb_id}: {status} ({error})", file=sys.stderr)
+            report_progress(tmdb_id)
+            if error.status in {401, 403}:
+                raise RuntimeError(
+                    "TMDB rejected the credentials or access; verify the token and permissions."
+                ) from error
+            if stop_on_error:
+                raise RuntimeError(f"{entity_label} {tmdb_id}: {status} ({error})") from error
+            return
+        if kind == "transport_error":
+            err: Exception = value
+            failed_count += 1
+            consecutive_transport_failures += 1
+            store.mark_status(tmdb_id, "failed", str(err), media_type=media_type)
+            print(f"{media_type}:{tmdb_id}: failed ({err})", file=sys.stderr)
+            report_progress(tmdb_id)
+            if stop_on_error:
+                raise RuntimeError(f"{entity_label} {tmdb_id}: failed ({err})") from err
+            if consecutive_transport_failures >= MAX_CONSECUTIVE_TRANSPORT_FAILURES:
+                raise RuntimeError(
+                    f"Network connection appears offline ({consecutive_transport_failures} consecutive "
+                    f"unreachable TMDB requests). Saved {succeeded} records safely; reconnect and run 'Retry failed' to resume."
+                ) from err
+            return
+
+        consecutive_transport_failures = 0
+        payload: dict[str, Any] | None = value
+        if payload is None:
+            store.mark_status(tmdb_id, "not_found", media_type=media_type)
+            not_found += 1
+            report_progress(tmdb_id)
+            return
+        if payload.get("id") != tmdb_id:
+            msg = f"TMDB response ID did not match requested ID {tmdb_id}"
+            failed_count += 1
+            store.mark_status(tmdb_id, "failed", msg, media_type=media_type)
+            print(f"{media_type}:{tmdb_id}: failed ({msg})", file=sys.stderr)
+            report_progress(tmdb_id)
+            if stop_on_error:
+                raise RuntimeError(msg)
+            return
+        if bool(payload.get("adult")) or is_explicit_adult_payload(
+            str(payload.get("title") or payload.get("name") or ""),
+            payload,
+            media_type=media_type,
+        ):
+            rejected_count += 1
+            store.mark_status(
+                tmdb_id,
+                "rejected",
+                "Filtered 18+ adult content",
+                media_type=media_type,
+            )
+            report_progress(tmdb_id)
+            return
+        try:
+            if media_type == "tv":
+                store.store_tv(payload)
+            else:
+                store.store_movie(payload)
+        except (sqlite3.Error, ValueError, TypeError) as err:
+            if is_non_retryable_payload_error(err):
+                rejected_count += 1
+                store.mark_status(tmdb_id, "rejected", str(err), media_type=media_type)
+                report_progress(tmdb_id)
+                return
+            failed_count += 1
+            store.mark_status(tmdb_id, "failed", str(err), media_type=media_type)
+            print(
+                f"{media_type}:{tmdb_id}: failed to store response ({err})",
+                file=sys.stderr,
+            )
+            report_progress(tmdb_id)
+            if stop_on_error:
+                raise RuntimeError(
+                    f"{entity_label} {tmdb_id}: failed to store response ({err})"
+                ) from err
+            return
+        succeeded += 1
+        if succeeded % 1000 == 0:
+            store.checkpoint_wal_passive()
+        report_progress(tmdb_id)
+
+    def fetch_safe(tmdb_id: int) -> tuple[str, Any]:
+        try:
+            return ("ok", fetch_payload(tmdb_id))
+        except IngestionStopped:
+            return ("stopped", None)
+        except TmdbApiError as error:
+            return ("api_error", error)
+        except (RuntimeError, ValueError, OSError, HTTPException) as error:
+            return ("transport_error", error)
 
     try:
         store.reset_interrupted_fetches(media_type)
@@ -417,137 +704,87 @@ def ingest_export(
             else {"fetched", "not_found", "rejected", "failed"}
         )
 
-        for tmdb_id in candidate_ids:
-            if stop_event is not None and stop_event.is_set():
-                break
-            prev_status = store.get_status(tmdb_id, media_type=media_type)
-            if prev_status in skipped_statuses:
-                has_cat = store.connection.execute(
-                    "SELECT 1 FROM media_catalog WHERE media_type = ? AND tmdb_id = ?",
-                    (media_type, tmdb_id),
-                ).fetchone()
-                if prev_status != "fetched" or has_cat is not None:
-                    continue
-            elif prev_status is None:
-                # Heal unindexed row already present in media_catalog without re-requesting TMDB
-                has_cat = store.connection.execute(
-                    "SELECT 1 FROM media_catalog WHERE media_type = ? AND tmdb_id = ? AND adult = 0",
-                    (media_type, tmdb_id),
-                ).fetchone()
-                if has_cat is not None:
-                    store.mark_status(tmdb_id, "fetched", media_type=media_type)
-                    continue
-            if limit is not None and processed >= limit:
-                break
+        def iter_eligible_ids() -> Iterator[int]:
+            dispatched = 0
+            for tmdb_id in candidate_ids:
+                if stop_event is not None and stop_event.is_set():
+                    break
+                prev_status = store.get_status(tmdb_id, media_type=media_type)
+                if prev_status in skipped_statuses:
+                    has_cat = store.connection.execute(
+                        "SELECT 1 FROM media_catalog WHERE media_type = ? AND tmdb_id = ?",
+                        (media_type, tmdb_id),
+                    ).fetchone()
+                    if prev_status != "fetched" or has_cat is not None:
+                        continue
+                elif prev_status is None:
+                    # Heal unindexed row already present in media_catalog without re-requesting TMDB
+                    has_cat = store.connection.execute(
+                        "SELECT 1 FROM media_catalog WHERE media_type = ? AND tmdb_id = ? AND adult = 0",
+                        (media_type, tmdb_id),
+                    ).fetchone()
+                    if has_cat is not None:
+                        store.mark_status(tmdb_id, "fetched", media_type=media_type)
+                        continue
+                if limit is not None and dispatched >= limit:
+                    break
+                dispatched += 1
+                yield tmdb_id
 
-            prev_status, prev_attempts, prev_error = store.get_status_detail(
-                tmdb_id, media_type=media_type
-            )
-            store.mark_status(tmdb_id, "fetching", media_type=media_type)
-            processed += 1
-            report_progress(tmdb_id)
+        if workers <= 1:
+            for tmdb_id in iter_eligible_ids():
+                if stop_event is not None and stop_event.is_set():
+                    break
+                outcome = fetch_safe(tmdb_id)
+                if outcome[0] == "stopped":
+                    break
+                handle_outcome(tmdb_id, outcome)
+        else:
+            in_flight_cap = workers * 2
+            id_iter = iter_eligible_ids()
+            in_flight: dict[Future[tuple[str, Any]], int] = {}
+            exhausted = False
+            stopped_early = False
+            pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="tmdb-fetch")
             try:
-                payload = (
-                    client.fetch_tv(tmdb_id, language)
-                    if media_type == "tv"
-                    else client.fetch_movie(tmdb_id, language)
-                )
-                consecutive_transport_failures = 0
-            except IngestionStopped:
-                processed = max(succeeded + not_found + failed_count + rejected_count, processed - 1)
-                store.revert_unstarted_fetch(
-                    tmdb_id,
-                    prev_status,
-                    prev_attempts,
-                    prev_error,
-                    media_type=media_type,
-                )
-                break
-            except TmdbApiError as error:
-                consecutive_transport_failures = 0
-                status = ingestion_status_for_http_error(error.status)
-                store.mark_status(tmdb_id, status, str(error), media_type=media_type)
-                if status == "rejected":
-                    rejected_count += 1
-                elif status == "not_found":
-                    not_found += 1
-                else:
-                    failed_count += 1
-                print(f"{media_type}:{tmdb_id}: {status} ({error})", file=sys.stderr)
-                report_progress(tmdb_id)
-                if error.status in {401, 403}:
-                    raise RuntimeError(
-                        "TMDB rejected the credentials or access; verify the token and permissions."
-                    ) from error
-                if stop_on_error:
-                    raise RuntimeError(f"{entity_label} {tmdb_id}: {status} ({error})") from error
-                continue
-            except (RuntimeError, ValueError, OSError, HTTPException) as error:
-                failed_count += 1
-                consecutive_transport_failures += 1
-                store.mark_status(tmdb_id, "failed", str(error), media_type=media_type)
-                print(f"{media_type}:{tmdb_id}: failed ({error})", file=sys.stderr)
-                report_progress(tmdb_id)
-                if stop_on_error:
-                    raise RuntimeError(f"{entity_label} {tmdb_id}: failed ({error})") from error
-                if consecutive_transport_failures >= MAX_CONSECUTIVE_TRANSPORT_FAILURES:
-                    raise RuntimeError(
-                        f"Network connection appears offline ({consecutive_transport_failures} consecutive "
-                        f"unreachable TMDB requests). Saved {succeeded} records safely; reconnect and run 'Retry failed' to resume."
-                    ) from error
-                continue
-
-            if payload is None:
-                store.mark_status(tmdb_id, "not_found", media_type=media_type)
-                not_found += 1
-                report_progress(tmdb_id)
-                continue
-            if payload.get("id") != tmdb_id:
-                error = f"TMDB response ID did not match requested ID {tmdb_id}"
-                failed_count += 1
-                store.mark_status(tmdb_id, "failed", error, media_type=media_type)
-                print(f"{media_type}:{tmdb_id}: failed ({error})", file=sys.stderr)
-                report_progress(tmdb_id)
-                if stop_on_error:
-                    raise RuntimeError(error)
-                continue
-            if bool(payload.get("adult")) or is_explicit_adult_payload(
-                str(payload.get("title") or payload.get("name") or ""),
-                payload,
-                media_type=media_type,
-            ):
-                rejected_count += 1
-                store.mark_status(
-                    tmdb_id,
-                    "rejected",
-                    "Filtered 18+ adult content",
-                    media_type=media_type,
-                )
-                report_progress(tmdb_id)
-                continue
-            try:
-                if media_type == "tv":
-                    store.store_tv(payload)
-                else:
-                    store.store_movie(payload)
-            except (sqlite3.Error, ValueError, TypeError) as error:
-                failed_count += 1
-                store.mark_status(tmdb_id, "failed", str(error), media_type=media_type)
-                print(
-                    f"{media_type}:{tmdb_id}: failed to store response ({error})",
-                    file=sys.stderr,
-                )
-                report_progress(tmdb_id)
-                if stop_on_error:
-                    raise RuntimeError(
-                        f"{entity_label} {tmdb_id}: failed to store response ({error})"
-                    ) from error
-                continue
-            succeeded += 1
-            if succeeded % 1000 == 0:
-                store.checkpoint_wal_passive()
-            report_progress(tmdb_id)
+                while not exhausted or in_flight:
+                    while (
+                        not exhausted
+                        and len(in_flight) < in_flight_cap
+                        and (stop_event is None or not stop_event.is_set())
+                    ):
+                        try:
+                            next_id = next(id_iter)
+                        except StopIteration:
+                            exhausted = True
+                            break
+                        in_flight[pool.submit(fetch_safe, next_id)] = next_id
+                    if stop_event is not None and stop_event.is_set():
+                        stopped_early = True
+                        for fut in list(in_flight):
+                            if fut.cancel():
+                                in_flight.pop(fut, None)
+                            elif fut.done():
+                                tid = in_flight.pop(fut)
+                                outcome = fut.result()
+                                if outcome[0] != "stopped":
+                                    handle_outcome(tid, outcome)
+                        break
+                    if not in_flight:
+                        break
+                    done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED, timeout=0.25)
+                    for fut in done:
+                        tid = in_flight.pop(fut)
+                        outcome = fut.result()
+                        if outcome[0] == "stopped":
+                            stopped_early = True
+                            exhausted = True
+                            continue
+                        handle_outcome(tid, outcome)
+            finally:
+                pool.shutdown(wait=not stopped_early, cancel_futures=stopped_early)
     finally:
+        client.close()
         if stats_out is not None:
             stats_out.update(
                 {
@@ -656,6 +893,10 @@ def _enrich_candidate_pairs(
                 store.store_movie(payload)
                 stored_movies += 1
         except (sqlite3.Error, ValueError, TypeError) as error:
+            if is_non_retryable_payload_error(error):
+                store.mark_status(tmdb_id, "rejected", str(error), media_type=media_type)
+                rejected += 1
+                continue
             store.mark_status(tmdb_id, "failed", str(error), media_type=media_type)
             failed += 1
             continue
@@ -765,15 +1006,204 @@ def retry_failed_records(
         store.close()
 
 
+def backfill_missing_raw_payloads(
+    database_path: Path,
+    access_token: str,
+    *,
+    media_type: str = "all",
+    limit: int | None = None,
+    include_existing: bool = False,
+    language: str = "en-US",
+    requests_per_second: float = 25.0,
+    stop_on_error: bool = False,
+    stop_event: threading.Event | None = None,
+    progress_callback: Callable[[int, int, int, int, str], None] | None = None,
+    db_write_lock: threading.Lock | None = None,
+) -> dict[str, int]:
+    """Re-fetch and persist compressed raw TMDB JSON for catalog rows missing `media_raw_payloads`."""
+    if requests_per_second <= 0 or requests_per_second > 40:
+        raise ValueError("requests_per_second must be between 0.5 and 40")
+    if media_type not in {"all", "movie", "tv"}:
+        raise ValueError("media_type must be 'all', 'movie', or 'tv'")
+
+    store = CatalogStore(database_path, write_lock=db_write_lock)
+    client = TmdbClient(
+        access_token,
+        request_interval=1 / requests_per_second,
+        stop_event=stop_event,
+        retry_callback=lambda tid, msg, item_media_type: store.record_ingestion_error(
+            "raw_payload_backfill",
+            msg,
+            tid,
+            item_media_type if item_media_type in {"movie", "tv"} else None,
+        ),
+    )
+    processed = stored_movies = stored_tv = not_found = failed = rejected = 0
+    consecutive_transport_failures = 0
+    workers = recommend_worker_count(requests_per_second, stop_on_error=stop_on_error)
+
+    def fetch_pair(pair: tuple[str, int]) -> tuple[str, Any]:
+        item_type, tmdb_id = pair
+        if stop_event is not None and stop_event.is_set():
+            return ("stopped", None)
+        try:
+            payload = (
+                client.fetch_tv(tmdb_id, language)
+                if item_type == "tv"
+                else client.fetch_movie(tmdb_id, language)
+            )
+            return ("ok", payload)
+        except IngestionStopped:
+            return ("stopped", None)
+        except TmdbApiError as error:
+            return ("api_error", error)
+        except (RuntimeError, ValueError, OSError, HTTPException) as error:
+            return ("transport_error", error)
+
+    def handle_pair(pair: tuple[str, int], outcome: tuple[str, Any]) -> None:
+        nonlocal processed, stored_movies, stored_tv, not_found, failed, rejected, consecutive_transport_failures
+        item_type, tmdb_id = pair
+        kind, value = outcome
+        if kind == "stopped":
+            return
+        processed += 1
+        if kind == "api_error":
+            err: TmdbApiError = value
+            consecutive_transport_failures = 0
+            status = ingestion_status_for_http_error(err.status)
+            store.mark_status(tmdb_id, status, str(err), media_type=item_type)
+            if status == "rejected":
+                rejected += 1
+            elif status == "not_found":
+                not_found += 1
+            else:
+                failed += 1
+                if err.status in {401, 403}:
+                    raise RuntimeError(
+                        "TMDB rejected the credentials or access; verify the token and permissions."
+                    ) from err
+            if stop_on_error and status == "failed":
+                raise RuntimeError(f"{item_type}:{tmdb_id}: failed ({err})") from err
+            return
+        if kind == "transport_error":
+            consecutive_transport_failures += 1
+            failed += 1
+            store.mark_status(tmdb_id, "failed", str(value), media_type=item_type)
+            if stop_on_error:
+                raise RuntimeError(f"{item_type}:{tmdb_id}: failed ({value})") from value
+            if consecutive_transport_failures >= MAX_CONSECUTIVE_TRANSPORT_FAILURES:
+                raise RuntimeError(
+                    f"Connection lost during raw payload backfill ({consecutive_transport_failures} consecutive failures)."
+                ) from value
+            return
+
+        consecutive_transport_failures = 0
+        payload = value
+        if payload is None:
+            not_found += 1
+            store.mark_status(tmdb_id, "not_found", media_type=item_type)
+            return
+        if bool(payload.get("adult")) or is_explicit_adult_payload(
+            str(payload.get("title") or payload.get("name") or ""),
+            payload,
+            media_type=item_type,
+        ):
+            rejected += 1
+            store.mark_status(
+                tmdb_id, "rejected", "Filtered 18+ adult content", media_type=item_type
+            )
+            return
+        try:
+            if item_type == "tv":
+                store.store_tv(payload)
+                stored_tv += 1
+            else:
+                store.store_movie(payload)
+                stored_movies += 1
+        except (sqlite3.Error, ValueError, TypeError) as error:
+            if is_non_retryable_payload_error(error):
+                rejected += 1
+                store.mark_status(tmdb_id, "rejected", str(error), media_type=item_type)
+                return
+            failed += 1
+            store.mark_status(tmdb_id, "failed", str(error), media_type=item_type)
+            if stop_on_error:
+                raise RuntimeError(f"{item_type}:{tmdb_id}: failed to store ({error})") from error
+            return
+
+        if (stored_movies + stored_tv) % 1000 == 0:
+            store.checkpoint_wal_passive()
+        if progress_callback is not None:
+            progress_callback(processed, stored_movies + stored_tv, not_found, tmdb_id, item_type)
+
+    try:
+        candidates = store.select_missing_raw_payload_items(
+            media_type=media_type, limit=limit, include_existing=include_existing
+        )
+        if workers <= 1:
+            for pair in candidates:
+                if stop_event is not None and stop_event.is_set():
+                    break
+                outcome = fetch_pair(pair)
+                if outcome[0] == "stopped":
+                    break
+                handle_pair(pair, outcome)
+        else:
+            in_flight_cap = workers * 2
+            pair_iter = iter(candidates)
+            in_flight: dict[Future[tuple[str, Any]], tuple[str, int]] = {}
+            exhausted = False
+            pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="tmdb-backfill")
+            try:
+                while not exhausted or in_flight:
+                    while (
+                        not exhausted
+                        and len(in_flight) < in_flight_cap
+                        and (stop_event is None or not stop_event.is_set())
+                    ):
+                        try:
+                            nxt = next(pair_iter)
+                        except StopIteration:
+                            exhausted = True
+                            break
+                        in_flight[pool.submit(fetch_pair, nxt)] = nxt
+                    if stop_event is not None and stop_event.is_set():
+                        for fut in list(in_flight):
+                            if fut.cancel():
+                                in_flight.pop(fut, None)
+                            elif fut.done():
+                                pair = in_flight.pop(fut)
+                                handle_pair(pair, fut.result())
+                        break
+                    if not in_flight:
+                        break
+                    done_futs, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+                    for fut in done_futs:
+                        pair = in_flight.pop(fut)
+                        handle_pair(pair, fut.result())
+            finally:
+                pool.shutdown(wait=True, cancel_futures=True)
+        store.checkpoint_wal_passive()
+        return {
+            "processed": processed,
+            "stored": stored_movies + stored_tv,
+            "storedMovies": stored_movies,
+            "storedTv": stored_tv,
+            "notFound": not_found,
+            "failed": failed,
+            "rejected": rejected,
+        }
+    finally:
+        store.close()
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Fetch and normalize TMDB movie/TV metadata or import CineScope backups."
     )
     parser.add_argument(
         "--media-type",
-        choices=("movie", "tv"),
-        default="movie",
-        help="Entity type to enrich from TMDB export (default: movie).",
+        choices=("movie", "tv", "all"),
+        default=None,
+        help="Entity type to enrich (default: movie, or 'all' with --backfill-raw-payloads).",
     )
     parser.add_argument(
         "--export",
@@ -791,6 +1221,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--hydrate-user-library",
         action="store_true",
         help="Enrich all missing Movie & TV titles from the imported CineScope user library.",
+    )
+    parser.add_argument(
+        "--backfill-raw-payloads",
+        action="store_true",
+        help="Re-fetch and store compressed raw TMDB JSON for catalog rows missing media_raw_payloads.",
+    )
+    parser.add_argument(
+        "--include-existing",
+        action="store_true",
+        help="With --backfill-raw-payloads, also refresh rows that already have media_raw_payloads (captures lists/translations/images).",
     )
     parser.add_argument("--user-id", default="local")
     parser.add_argument("--database", type=Path, default=DEFAULT_DATABASE)
@@ -880,7 +1320,35 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    if args.media_type == "tv":
+    if args.backfill_raw_payloads:
+        try:
+            token = load_access_token(args.env_file)
+            target_type = args.media_type or "all"
+            limit = None if args.all else args.limit if args.limit is not None else 10
+            stats = backfill_missing_raw_payloads(
+                args.database,
+                token,
+                media_type=target_type,
+                limit=limit,
+                include_existing=args.include_existing,
+                language=args.language,
+                requests_per_second=args.requests_per_second,
+                stop_on_error=args.stop_on_error,
+            )
+        except (OSError, RuntimeError, ValueError) as error:
+            print(f"Raw payload backfill stopped: {error}", file=sys.stderr)
+            return 1
+        print(
+            f"Raw payload backfill complete: attempted={stats['processed']}, "
+            f"stored={stats['stored']} (movies={stats['storedMovies']}, tv={stats['storedTv']}), "
+            f"not_found={stats['notFound']}, rejected={stats['rejected']}, failed={stats['failed']}"
+        )
+        return 0
+
+    media_type = args.media_type or "movie"
+    if media_type == "all":
+        raise SystemExit("--media-type all is only supported with --backfill-raw-payloads")
+    if media_type == "tv":
         export_path = args.export or discover_export_for_kind(
             PROJECT_ROOT, ExportKind.TV_SERIES.value, args.database
         )
@@ -904,7 +1372,7 @@ def main(argv: list[str] | None = None) -> int:
             strategy=args.strategy,
             min_popularity=args.min_popularity,
             exclude_video=args.exclude_video,
-            media_type=args.media_type,
+            media_type=media_type,
         )
     except (OSError, RuntimeError, ValueError) as error:
         print(f"Ingestion stopped: {error}", file=sys.stderr)
