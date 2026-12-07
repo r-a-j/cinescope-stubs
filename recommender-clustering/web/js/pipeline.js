@@ -143,121 +143,710 @@ const MINING_MODE_LABELS = {
   compute_momentum: 'Daily Popularity Momentum'
 };
 
-async function loadMiningHub(silent = true) {
-  if (!elements.miningHubGrid || !state.phase2ApiAvailable) return;
-  try {
-    const m = await requestJson('/api/mining/overview', { silent });
-    const raw = m.rawPayloads || {};
-    const arch = m.normalizedArchives || {};
-    const dp = m.deepPages || {};
-    const imdb = m.imdbRatings || {};
-    const wd = m.wikidata || {};
-    const col = m.collections || {};
-    const ppl = m.people || {};
-    const tv = m.tvSeasons || {};
-    const mom = m.popularityMomentum || {};
+function activeOptionPresetForRun(run) {
+  if (!run || (run.status !== 'running' && run.status !== 'stopping')) return null;
+  const mode = run.mode || 'export';
+  if (mode === 'export') {
+    if (run.targetMediaType === 'tv') return 'all_tv';
+    if (run.targetMediaType === 'movie') return 'all_movies';
+    return 'all_media';
+  }
+  if (mode === 'backfill_raw_payloads') {
+    return run.includeExisting ? 'refresh_all_raw_payloads' : 'backfill_raw_payloads';
+  }
+  return mode;
+}
 
-    const cardsSpec = [
-      {
-        preset: 'backfill_raw_payloads',
-        tag: 'TMDB · RESUMABLE',
-        title: 'Raw JSON Archive',
-        stat: `${formatNumber(raw.stored || 0)} / ${formatNumber(m.catalogTotal || 0)} (${raw.percent || 0}%)`,
-        sub: `${formatNumber(raw.missing || 0)} titles missing raw JSON`,
-        btn: raw.missing > 0 ? 'Resume backfill ↗' : 'Refresh all ↗',
-        overridePreset: raw.missing > 0 ? 'backfill_raw_payloads' : 'refresh_all_raw_payloads'
-      },
-      {
-        preset: 'reindex_raw_payloads',
-        tag: 'LOCAL · 0 API CALLS',
-        title: 'Index Raw JSON Archives',
-        stat: `${formatNumber(arch.mediaLists || 0)} list links · ${formatNumber(arch.translations || 0)} translations`,
-        sub: `${formatNumber(arch.images || 0)} images · smart DS & aggregate credits`,
-        btn: 'Run local re-index ↗'
-      },
-      {
-        preset: 'deep_pages',
-        tag: 'TMDB · RESUMABLE',
-        title: 'Deep Pages (2-5)',
-        stat: `${formatNumber(dp.completedTitles || 0)} titles scanned`,
-        sub: `${formatNumber(arch.uniqueLists || 0)} curated lists · extra reviews & recs`,
-        btn: 'Start / Resume ↗'
-      },
-      {
-        preset: 'sync_imdb',
-        tag: 'FREE TSV · OFFLINE JOIN',
-        title: 'IMDb Public Ratings',
-        stat: `${formatNumber(imdb.stored || 0)} IMDb ratings matched`,
-        sub: 'Blends IMDb votes & upgrades ds_eligible',
-        btn: 'Sync IMDb TSV ↗'
-      },
-      {
-        preset: 'mine_wikidata',
-        tag: 'WIKIDATA · 50/REQ',
-        title: 'Wikidata Awards & IDs',
-        stat: `${formatNumber(wd.stored || 0)} Q-IDs enriched`,
-        sub: 'Oscars/awards, movements, RT & Letterboxd IDs',
-        btn: 'Start / Resume ↗'
-      },
-      {
-        preset: 'mine_collections',
-        tag: 'TMDB · ~10K TOTAL',
-        title: 'Collection Details',
-        stat: `${formatNumber(col.enriched || 0)} / ${formatNumber(col.total || 0)} (${col.percent || 0}%)`,
-        sub: 'Full franchise overviews & ordered parts',
-        btn: 'Start / Resume ↗'
-      },
-      {
-        preset: 'mine_tv_seasons',
-        tag: 'TMDB · RESUMABLE',
-        title: 'TV Seasons & Episodes',
-        stat: `${formatNumber(tv.seasons || 0)} seasons · ${formatNumber(tv.episodes || 0)} episodes`,
-        sub: 'Episode ratings, air dates & guest stars',
-        btn: 'Start / Resume ↗'
-      },
-      {
-        preset: 'mine_people',
-        tag: 'TMDB · RESUMABLE',
-        title: 'People Biographies',
-        stat: `${formatNumber(ppl.enriched || 0)} / ${formatNumber(ppl.total || 0)} enriched`,
-        sub: 'Favorites first, then top credited artists',
-        btn: 'Start / Resume ↗'
-      },
-      {
-        preset: 'compute_momentum',
-        tag: 'LOCAL · 0 API CALLS',
-        title: 'Popularity Momentum',
-        stat: `${formatNumber(mom.tracked || 0)} titles tracked`,
-        sub: mom.latestDate ? `Latest diff: ${mom.latestDate}` : 'Diffs local daily export snapshots',
-        btn: 'Compute velocity ↗'
+function formatEtaSeconds(seconds) {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '';
+  if (seconds < 60) return `~${Math.ceil(seconds)}s left`;
+  if (seconds < 3600) return `~${Math.floor(seconds / 60)}m ${Math.round(seconds % 60)}s left`;
+  const h = Math.floor(seconds / 3600);
+  const m = Math.round((seconds % 3600) / 60);
+  return `~${h}h ${m}m left`;
+}
+
+function buildOptionProgressGroups() {
+  const prog = state.lastOverviewProgress || {};
+  const movies = prog.movies || {};
+  const tv = prog.tv || {};
+  const combined = prog.combined || {};
+  const library = prog.library || {};
+  const m = state.lastMiningOverview || {};
+  const raw = m.rawPayloads || {};
+  const arch = m.normalizedArchives || {};
+  const dp = m.deepPages || {};
+  const imdb = m.imdbRatings || {};
+  const wd = m.wikidata || {};
+  const col = m.collections || {};
+  const ppl = m.people || {};
+  const tvS = m.tvSeasons || {};
+  const mom = m.popularityMomentum || {};
+  const failedCnt = Number(state.lastFailedCount || 0);
+
+  return [
+    {
+      group: 'Core TMDB Catalog',
+      items: [
+        {
+          preset: 'all_media',
+          label: 'All TV & Movies',
+          done: combined.enriched || 0,
+          total: combined.total || 0,
+          percent: combined.percent || 0,
+          barClass: 'track-bar-combined',
+          detail: `${formatNumber(combined.enriched || 0)} / ${formatNumber(combined.total || 0)} IDs`
+        },
+        {
+          preset: 'all_movies',
+          label: 'All Movies',
+          done: movies.enriched || 0,
+          total: movies.total || 0,
+          percent: movies.percent || 0,
+          barClass: 'track-bar-movie',
+          detail: `${formatNumber(movies.enriched || 0)} / ${formatNumber(movies.total || 0)} IDs`
+        },
+        {
+          preset: 'all_tv',
+          label: 'All TV Series',
+          done: tv.enriched || 0,
+          total: tv.total || 0,
+          percent: tv.percent || 0,
+          barClass: 'track-bar-tv',
+          detail: `${formatNumber(tv.enriched || 0)} / ${formatNumber(tv.total || 0)} IDs`
+        },
+        {
+          preset: 'hydrate_library',
+          label: 'CineScope Library',
+          done: library.enriched || 0,
+          total: library.total || 0,
+          percent: library.available ? library.percent || 0 : 0,
+          barClass: 'track-bar-library',
+          detail: library.available
+            ? `${formatNumber(library.enriched || 0)} / ${formatNumber(library.total || 0)} titles`
+            : 'No backup loaded'
+        },
+        {
+          preset: 'retry_failed',
+          label: 'Failed Recovery',
+          done: failedCnt === 0 ? 1 : 0,
+          total: failedCnt === 0 ? 1 : failedCnt,
+          percent: failedCnt === 0 ? 100 : 0,
+          barClass: 'track-bar-local',
+          detail: failedCnt === 0 ? '0 failed (clean)' : `${formatNumber(failedCnt)} retryable`
+        }
+      ]
+    },
+    {
+      group: 'Raw JSON & Local Indexing',
+      items: [
+        {
+          preset: 'backfill_raw_payloads',
+          label: 'Raw JSON Archive',
+          done: raw.stored || 0,
+          total: m.catalogTotal || 0,
+          percent: raw.percent || 0,
+          barClass: 'track-bar-movie',
+          detail: `${formatNumber(raw.stored || 0)} / ${formatNumber(m.catalogTotal || 0)} saved`
+        },
+        {
+          preset: 'reindex_raw_payloads',
+          label: 'Local Raw JSON Re-Index',
+          done: arch.indexedTitles || 0,
+          total: arch.total || raw.stored || 0,
+          percent: arch.percent || 0,
+          barClass: 'track-bar-local',
+          detail: `${formatNumber(arch.indexedTitles || 0)} / ${formatNumber(arch.total || raw.stored || 0)} indexed`
+        }
+      ]
+    },
+    {
+      group: 'Deep TMDB Mining (Resumable)',
+      items: [
+        {
+          preset: 'deep_pages',
+          label: 'Deep Pages (2-5)',
+          done: dp.completedTitles || 0,
+          total: dp.total || raw.stored || 0,
+          percent: dp.percent || 0,
+          barClass: 'track-bar-movie',
+          detail: `${formatNumber(dp.completedTitles || 0)} / ${formatNumber(dp.total || raw.stored || 0)} titles`
+        },
+        {
+          preset: 'mine_collections',
+          label: 'Collection Details',
+          done: col.enriched || 0,
+          total: col.total || 0,
+          percent: col.percent || 0,
+          barClass: 'track-bar-movie',
+          detail: `${formatNumber(col.enriched || 0)} / ${formatNumber(col.total || 0)} collections`
+        },
+        {
+          preset: 'mine_tv_seasons',
+          label: 'TV Seasons & Episodes',
+          done: tvS.enrichedSeries || 0,
+          total: tvS.totalSeries || 0,
+          percent: tvS.percent || 0,
+          barClass: 'track-bar-tv',
+          detail: `${formatNumber(tvS.seasons || 0)} seasons · ${formatNumber(tvS.episodes || 0)} eps`
+        },
+        {
+          preset: 'mine_people',
+          label: 'People Biographies',
+          done: ppl.enriched || 0,
+          total: ppl.total || 0,
+          percent: ppl.percent || 0,
+          barClass: 'track-bar-library',
+          detail: `${formatNumber(ppl.enriched || 0)} / ${formatNumber(ppl.total || 0)} people`
+        }
+      ]
+    },
+    {
+      group: 'External & Derived Signals',
+      items: [
+        {
+          preset: 'sync_imdb',
+          label: 'IMDb Public Ratings',
+          done: imdb.stored || 0,
+          total: imdb.total || 0,
+          percent: imdb.percent || 0,
+          barClass: 'track-bar-tv',
+          detail: `${formatNumber(imdb.stored || 0)} / ${formatNumber(imdb.total || 0)} matched`
+        },
+        {
+          preset: 'mine_wikidata',
+          label: 'Wikidata Awards & IDs',
+          done: wd.stored || 0,
+          total: wd.total || 0,
+          percent: wd.percent || 0,
+          barClass: 'track-bar-tv',
+          detail: `${formatNumber(wd.stored || 0)} / ${formatNumber(wd.total || 0)} Q-IDs`
+        },
+        {
+          preset: 'compute_momentum',
+          label: 'Popularity Momentum',
+          done: mom.tracked || 0,
+          total: mom.total || m.catalogTotal || 0,
+          percent: mom.percent || 0,
+          barClass: 'track-bar-local',
+          detail: `${formatNumber(mom.tracked || 0)} / ${formatNumber(mom.total || m.catalogTotal || 0)} tracked`
+        }
+      ]
+    }
+  ];
+}
+
+function renderActiveJobProgress(run) {
+  if (!elements.activeJobProgress) return;
+  const running = run && (run.status === 'running' || run.status === 'stopping');
+  elements.activeJobProgress.hidden = !running;
+  if (!running) return;
+
+  const activePreset = activeOptionPresetForRun(run);
+  const groups = buildOptionProgressGroups();
+  let matchedItem = null;
+  for (const g of groups) {
+    for (const it of g.items) {
+      if (it.preset === activePreset || (activePreset === 'refresh_all_raw_payloads' && it.preset === 'backfill_raw_payloads')) {
+        matchedItem = it;
+        break;
       }
-    ];
+    }
+  }
 
-    elements.miningHubGrid.replaceChildren();
-    for (const spec of cardsSpec) {
-      const category = spec.tag.startsWith('LOCAL')
-        ? 'local'
-        : spec.tag.startsWith('TMDB')
-          ? 'tmdb'
-          : 'external';
-      const card = node('div', `mining-card mining-card-${category}`);
-      const head = node('div', 'mining-card-head');
-      head.append(
-        node('strong', '', spec.title),
-        node('span', `mining-tag mining-tag-${category}`, spec.tag)
+  const label =
+    MINING_MODE_LABELS[run.mode] ||
+    (matchedItem ? matchedItem.label : 'TMDB Extraction');
+  if (elements.activeJobLabel) {
+    elements.activeJobLabel.textContent =
+      run.status === 'stopping' ? `Stopping ${label}…` : label;
+  }
+
+  const processed = Number(run.processed || 0);
+  const stored = Number(run.stored || 0);
+  const total = run.target || (matchedItem && matchedItem.total) || 0;
+  let pct = 0;
+  if (activePreset === 'refresh_all_raw_payloads' && total > 0) {
+    pct = Math.min(100, (processed / total) * 100);
+  } else if (matchedItem && matchedItem.total > 0) {
+    const liveDone = Math.min(matchedItem.total, matchedItem.done);
+    pct = Math.min(100, (liveDone / matchedItem.total) * 100);
+  } else if (total > 0) {
+    pct = Math.min(100, (processed / total) * 100);
+  }
+
+  const isPreparing = processed === 0;
+  if (elements.activeJobBar) {
+    elements.activeJobBar.classList.toggle('is-indeterminate', isPreparing);
+    if (isPreparing) {
+      elements.activeJobBar.removeAttribute('value');
+    } else {
+      elements.activeJobBar.value = Math.max(0.5, Number(pct.toFixed(2)));
+    }
+  }
+  if (elements.activeJobPercent) {
+    elements.activeJobPercent.textContent = isPreparing
+      ? 'PREPARING…'
+      : `${pct.toFixed(pct >= 10 || pct === 0 ? 1 : 2)}%`;
+  }
+
+  let rateText = 'Initializing workers…';
+  if (processed > 0 && run.startedAt) {
+    const elapsedSec = Math.max(1, (Date.now() - Date.parse(run.startedAt)) / 1000);
+    const rate = processed / elapsedSec;
+    const rem = total > 0 ? Math.max(0, total - (matchedItem ? matchedItem.done : processed)) : 0;
+    const eta = rem > 0 && rate > 0.1 ? formatEtaSeconds(rem / rate) : '';
+    rateText = `${rate.toFixed(1)} items/s${eta ? ` · ${eta}` : ''}`;
+  }
+  if (elements.activeJobCounts) {
+    elements.activeJobCounts.textContent = isPreparing
+      ? 'Scanning SQLite queue & preparing first batch…'
+      : `Attempted ${formatNumber(processed)} · stored ${formatNumber(stored)}${matchedItem && matchedItem.total ? ` · overall ${formatNumber(matchedItem.done)} / ${formatNumber(matchedItem.total)}` : ''}`;
+  }
+  if (elements.activeJobRate) {
+    elements.activeJobRate.textContent = rateText;
+  }
+}
+
+function renderExtractionProgressMatrix() {
+  if (!elements.extractionProgressGrid) return;
+  const groups = buildOptionProgressGroups();
+  const activePreset = activeOptionPresetForRun(state.lastIngestionRun);
+  const selectedPreset = elements.batchPreset ? elements.batchPreset.value : 'all_media';
+
+  elements.extractionProgressGrid.replaceChildren();
+  for (const grp of groups) {
+    const section = node('div', 'option-progress-group');
+    section.append(node('div', 'option-progress-group-title', grp.group));
+    const list = node('div', 'option-progress-list');
+    for (const item of grp.items) {
+      const isRunningThis =
+        activePreset === item.preset ||
+        (activePreset === 'refresh_all_raw_payloads' && item.preset === 'backfill_raw_payloads');
+      const isSelected =
+        selectedPreset === item.preset ||
+        (selectedPreset === 'refresh_all_raw_payloads' && item.preset === 'backfill_raw_payloads');
+
+      const row = node(
+        'button',
+        `option-progress-item${isRunningThis ? ' is-active' : ''}${isSelected ? ' is-selected' : ''}`
       );
-      const stat = node('div', 'mining-stat', spec.stat);
-      const sub = node('small', 'mining-sub', spec.sub);
-      const btn = node('button', 'secondary-button mini-btn mining-start-btn', spec.btn);
-      btn.type = 'button';
+      row.type = 'button';
+      row.dataset.preset = item.preset;
+
+      const head = node('div', 'option-progress-head');
+      const titleWrap = node('span', 'option-progress-title');
+      titleWrap.append(node('strong', '', item.label));
+      if (isRunningThis) {
+        titleWrap.append(node('span', 'track-live-pill', 'ACTIVE'));
+      }
+      const pctLabel = node('span', 'option-progress-pct', `${Number(item.percent || 0).toFixed(item.percent >= 10 || !item.percent ? 1 : 2)}%`);
+      head.append(titleWrap, pctLabel);
+
+      const bar = document.createElement('progress');
+      bar.className = `track-bar ${item.barClass}${isRunningThis && (state.lastIngestionRun?.processed || 0) === 0 ? ' is-indeterminate' : ''}`;
+      bar.max = 100;
+      if (!(isRunningThis && (state.lastIngestionRun?.processed || 0) === 0)) {
+        bar.value = Math.max(0, Math.min(100, Number(item.percent || 0)));
+      }
+      bar.setAttribute('aria-label', `${item.label} progress`);
+
+      const foot = node('div', 'option-progress-foot', item.detail);
+      row.append(head, bar, foot);
+      row.addEventListener('click', () => {
+        if (elements.batchPreset) {
+          elements.batchPreset.value = item.preset;
+          renderExtractionProgressMatrix();
+        }
+      });
+      list.append(row);
+    }
+    section.append(list);
+    elements.extractionProgressGrid.append(section);
+  }
+  renderScopePicker();
+}
+
+// ==========================================
+// TARGET SCOPE PICKER (custom listbox with per-option progress)
+// ==========================================
+function progressItemForPreset(preset, groups) {
+  const lookup = preset === 'refresh_all_raw_payloads' ? 'backfill_raw_payloads' : preset;
+  for (const g of groups) {
+    for (const it of g.items) {
+      if (it.preset === lookup) return it;
+    }
+  }
+  return null;
+}
+
+function formatOptionPercent(value) {
+  const pct = Number(value || 0);
+  return `${pct.toFixed(pct >= 10 || pct === 0 ? 1 : 2)}%`;
+}
+
+function splitOptionText(text) {
+  const idx = text.indexOf(' · ');
+  if (idx === -1) return { title: text.trim(), sub: '' };
+  return { title: text.slice(0, idx).trim(), sub: text.slice(idx + 3).trim() };
+}
+
+function scopePickerIsOpen() {
+  return Boolean(elements.scopePickerPanel && !elements.scopePickerPanel.hidden);
+}
+
+function setScopePreset(preset) {
+  if (!elements.batchPreset || elements.batchPreset.value === preset) return;
+  elements.batchPreset.value = preset;
+  elements.batchPreset.dispatchEvent(new Event('change', { bubbles: true }));
+}
+
+function renderScopePicker() {
+  const select = elements.batchPreset;
+  const panel = elements.scopePickerPanel;
+  if (!select || !panel || !elements.scopePickerTrigger) return;
+
+  const groups = buildOptionProgressGroups();
+  const activePreset = activeOptionPresetForRun(state.lastIngestionRun);
+  const isPreparing = (state.lastIngestionRun?.processed || 0) === 0;
+  const selected = select.value;
+  const focusedPreset = document.activeElement?.closest?.('.scope-option')?.dataset.preset;
+
+  // Trigger summary for the selected option
+  const selectedOption = select.selectedOptions[0];
+  const selText = splitOptionText(selectedOption ? selectedOption.textContent : '');
+  const selItem = progressItemForPreset(selected, groups);
+  const selRunning = activePreset === selected;
+  if (elements.scopeTriggerTitle) elements.scopeTriggerTitle.textContent = selText.title;
+  if (elements.scopeTriggerSub) {
+    elements.scopeTriggerSub.textContent = selItem
+      ? `${selText.sub}${selText.sub ? ' · ' : ''}${selItem.detail}`
+      : selText.sub;
+  }
+  if (elements.scopeTriggerPct) {
+    elements.scopeTriggerPct.textContent = selRunning ? 'RUNNING' : selItem ? formatOptionPercent(selItem.percent) : '';
+    elements.scopeTriggerPct.classList.toggle('is-running', selRunning);
+  }
+  if (elements.scopeTriggerBar) {
+    elements.scopeTriggerBar.hidden = !selItem;
+    if (selItem) {
+      elements.scopeTriggerBar.className = `track-bar ${selItem.barClass}${selRunning && isPreparing ? ' is-indeterminate' : ''}`;
+      if (selRunning && isPreparing) elements.scopeTriggerBar.removeAttribute('value');
+      else elements.scopeTriggerBar.value = Math.max(0, Math.min(100, Number(selItem.percent || 0)));
+    }
+  }
+  elements.scopePickerTrigger.classList.toggle('is-running', selRunning);
+
+  // Option list mirrors the native <select> optgroups exactly
+  panel.replaceChildren();
+  for (const optgroup of select.querySelectorAll('optgroup')) {
+    const groupEl = node('div', 'scope-group');
+    groupEl.setAttribute('role', 'group');
+    const groupTitle = node('div', 'scope-group-title', optgroup.label);
+    groupEl.setAttribute('aria-label', optgroup.label);
+    groupEl.append(groupTitle);
+
+    for (const opt of optgroup.querySelectorAll('option')) {
+      const text = splitOptionText(opt.textContent);
+      const item = progressItemForPreset(opt.value, groups);
+      const isSel = opt.value === selected;
+      const isRun = activePreset === opt.value;
+      // Full refresh re-fetches everything, so its "coverage" is shown as the archive coverage
+      const isRefresh = opt.value === 'refresh_all_raw_payloads';
+
+      const row = node(
+        'button',
+        `scope-option${isSel ? ' is-selected' : ''}${isRun ? ' is-running' : ''}`
+      );
+      row.type = 'button';
+      row.tabIndex = -1;
+      row.dataset.preset = opt.value;
+      row.setAttribute('role', 'option');
+      row.setAttribute('aria-selected', String(isSel));
+
+      const copy = node('span', 'scope-option-copy');
+      const titleLine = node('span', 'scope-option-title');
+      titleLine.append(node('strong', '', text.title));
+      if (isRun) titleLine.append(node('span', 'track-live-pill', 'ACTIVE'));
+      else if (isSel) titleLine.append(node('span', 'scope-selected-pill', 'SELECTED'));
+      copy.append(titleLine);
+      if (text.sub) copy.append(node('small', 'scope-option-sub', text.sub));
+
+      const prog = node('span', 'scope-option-progress');
+      if (item) {
+        const head = node('span', 'scope-option-progress-head');
+        head.append(
+          node('span', 'scope-option-detail', isRefresh ? `Archive ${item.detail}` : item.detail),
+          node('span', 'scope-option-pct', formatOptionPercent(item.percent))
+        );
+        const bar = document.createElement('progress');
+        const indeterminate = isRun && isPreparing;
+        bar.className = `track-bar ${item.barClass}${indeterminate ? ' is-indeterminate' : ''}`;
+        bar.max = 100;
+        if (!indeterminate) bar.value = Math.max(0, Math.min(100, Number(item.percent || 0)));
+        bar.setAttribute('aria-label', `${text.title} progress ${formatOptionPercent(item.percent)}`);
+        prog.append(head, bar);
+      } else {
+        prog.append(node('span', 'scope-option-detail', 'Progress loading…'));
+      }
+
+      row.append(copy, prog);
+      row.addEventListener('click', () => {
+        setScopePreset(opt.value);
+        closeScopePicker(true);
+      });
+      groupEl.append(row);
+    }
+    panel.append(groupEl);
+  }
+
+  if (scopePickerIsOpen() && focusedPreset) {
+    panel.querySelector(`.scope-option[data-preset="${focusedPreset}"]`)?.focus({ preventScroll: true });
+  }
+}
+
+function openScopePicker() {
+  if (!elements.scopePickerPanel) return;
+  renderScopePicker();
+  elements.scopePickerPanel.hidden = false;
+  elements.scopePickerTrigger.setAttribute('aria-expanded', 'true');
+  elements.scopePicker.classList.add('is-open');
+  // Parent .panel clips overflow; let the listbox escape while open
+  elements.scopePicker.closest('.panel')?.classList.add('has-open-popover');
+  const current =
+    elements.scopePickerPanel.querySelector('.scope-option.is-selected') ||
+    elements.scopePickerPanel.querySelector('.scope-option');
+  if (current) {
+    current.focus({ preventScroll: true });
+    current.scrollIntoView({ block: 'nearest' });
+  }
+}
+
+function closeScopePicker(returnFocus = false) {
+  if (!elements.scopePickerPanel || elements.scopePickerPanel.hidden) return;
+  elements.scopePickerPanel.hidden = true;
+  elements.scopePickerTrigger.setAttribute('aria-expanded', 'false');
+  elements.scopePicker.classList.remove('is-open');
+  elements.scopePicker.closest('.panel')?.classList.remove('has-open-popover');
+  if (returnFocus) elements.scopePickerTrigger.focus();
+}
+
+function initScopePicker() {
+  if (!elements.scopePicker || !elements.scopePickerTrigger || !elements.scopePickerPanel) return;
+  elements.scopePickerTrigger.addEventListener('click', () => {
+    if (scopePickerIsOpen()) closeScopePicker();
+    else openScopePicker();
+  });
+  elements.scopePickerTrigger.addEventListener('keydown', (event) => {
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      openScopePicker();
+    }
+  });
+  elements.scopePickerPanel.addEventListener('keydown', (event) => {
+    const options = [...elements.scopePickerPanel.querySelectorAll('.scope-option')];
+    const idx = options.indexOf(document.activeElement);
+    let next = null;
+    if (event.key === 'ArrowDown') next = options[Math.min(options.length - 1, idx + 1)];
+    else if (event.key === 'ArrowUp') next = options[Math.max(0, idx - 1)];
+    else if (event.key === 'Home') next = options[0];
+    else if (event.key === 'End') next = options[options.length - 1];
+    else if (event.key === 'Escape') {
+      event.preventDefault();
+      closeScopePicker(true);
+      return;
+    } else if (event.key === 'Tab') {
+      closeScopePicker();
+      return;
+    }
+    if (next) {
+      event.preventDefault();
+      next.focus();
+      next.scrollIntoView({ block: 'nearest' });
+    }
+  });
+  document.addEventListener('pointerdown', (event) => {
+    if (scopePickerIsOpen() && !elements.scopePicker.contains(event.target)) closeScopePicker();
+  });
+  renderScopePicker();
+}
+
+function renderMiningHubCards() {
+  if (!elements.miningHubGrid || !state.lastMiningOverview) return;
+  const m = state.lastMiningOverview;
+  const raw = m.rawPayloads || {};
+  const arch = m.normalizedArchives || {};
+  const dp = m.deepPages || {};
+  const imdb = m.imdbRatings || {};
+  const wd = m.wikidata || {};
+  const col = m.collections || {};
+  const ppl = m.people || {};
+  const tv = m.tvSeasons || {};
+  const mom = m.popularityMomentum || {};
+  const activePreset = activeOptionPresetForRun(state.lastIngestionRun);
+
+  const cardsSpec = [
+    {
+      preset: 'backfill_raw_payloads',
+      tag: 'TMDB · RESUMABLE',
+      title: 'Raw JSON Archive',
+      percent: raw.percent || 0,
+      barClass: 'track-bar-movie',
+      stat: `${formatNumber(raw.stored || 0)} / ${formatNumber(m.catalogTotal || 0)}`,
+      sub: `${formatNumber(raw.missing || 0)} titles missing raw JSON`,
+      btn: raw.missing > 0 ? 'Resume backfill ↗' : 'Refresh all ↗',
+      overridePreset: raw.missing > 0 ? 'backfill_raw_payloads' : 'refresh_all_raw_payloads'
+    },
+    {
+      preset: 'reindex_raw_payloads',
+      tag: 'LOCAL · 0 API CALLS',
+      title: 'Index Raw JSON Archives',
+      percent: arch.percent || 0,
+      barClass: 'track-bar-local',
+      stat: `${formatNumber(arch.indexedTitles || 0)} / ${formatNumber(arch.total || raw.stored || 0)} indexed`,
+      sub: `${formatNumber(arch.mediaLists || 0)} lists · ${formatNumber(arch.translations || 0)} translations · ${formatNumber(arch.images || 0)} images`,
+      btn: 'Run local re-index ↗'
+    },
+    {
+      preset: 'deep_pages',
+      tag: 'TMDB · RESUMABLE',
+      title: 'Deep Pages (2-5)',
+      percent: dp.percent || 0,
+      barClass: 'track-bar-movie',
+      stat: `${formatNumber(dp.completedTitles || 0)} / ${formatNumber(dp.total || raw.stored || 0)} titles`,
+      sub: `${formatNumber(arch.uniqueLists || 0)} curated lists · extra reviews & recs`,
+      btn: 'Start / Resume ↗'
+    },
+    {
+      preset: 'sync_imdb',
+      tag: 'FREE TSV · OFFLINE JOIN',
+      title: 'IMDb Public Ratings',
+      percent: imdb.percent || 0,
+      barClass: 'track-bar-tv',
+      stat: `${formatNumber(imdb.stored || 0)} / ${formatNumber(imdb.total || 0)} matched`,
+      sub: 'Blends IMDb votes & upgrades ds_eligible',
+      btn: 'Sync IMDb TSV ↗'
+    },
+    {
+      preset: 'mine_wikidata',
+      tag: 'WIKIDATA · 50/REQ',
+      title: 'Wikidata Awards & IDs',
+      percent: wd.percent || 0,
+      barClass: 'track-bar-tv',
+      stat: `${formatNumber(wd.stored || 0)} / ${formatNumber(wd.total || 0)} Q-IDs`,
+      sub: 'Oscars/awards, movements, RT & Letterboxd IDs',
+      btn: 'Start / Resume ↗'
+    },
+    {
+      preset: 'mine_collections',
+      tag: 'TMDB · ~10K TOTAL',
+      title: 'Collection Details',
+      percent: col.percent || 0,
+      barClass: 'track-bar-movie',
+      stat: `${formatNumber(col.enriched || 0)} / ${formatNumber(col.total || 0)} collections`,
+      sub: 'Full franchise overviews & ordered parts',
+      btn: 'Start / Resume ↗'
+    },
+    {
+      preset: 'mine_tv_seasons',
+      tag: 'TMDB · RESUMABLE',
+      title: 'TV Seasons & Episodes',
+      percent: tv.percent || 0,
+      barClass: 'track-bar-tv',
+      stat: `${formatNumber(tv.seasons || 0)} seasons · ${formatNumber(tv.episodes || 0)} episodes`,
+      sub: `${formatNumber(tv.enrichedSeries || 0)} / ${formatNumber(tv.totalSeries || 0)} series covered`,
+      btn: 'Start / Resume ↗'
+    },
+    {
+      preset: 'mine_people',
+      tag: 'TMDB · RESUMABLE',
+      title: 'People Biographies',
+      percent: ppl.percent || 0,
+      barClass: 'track-bar-library',
+      stat: `${formatNumber(ppl.enriched || 0)} / ${formatNumber(ppl.total || 0)} people`,
+      sub: 'Favorites first, then top credited artists',
+      btn: 'Start / Resume ↗'
+    },
+    {
+      preset: 'compute_momentum',
+      tag: 'LOCAL · 0 API CALLS',
+      title: 'Popularity Momentum',
+      percent: mom.percent || 0,
+      barClass: 'track-bar-local',
+      stat: `${formatNumber(mom.tracked || 0)} / ${formatNumber(mom.total || m.catalogTotal || 0)} tracked`,
+      sub: mom.latestDate ? `Latest diff: ${mom.latestDate}` : 'Diffs local daily export snapshots',
+      btn: 'Compute velocity ↗'
+    }
+  ];
+
+  elements.miningHubGrid.replaceChildren();
+  for (const spec of cardsSpec) {
+    const category = spec.tag.startsWith('LOCAL')
+      ? 'local'
+      : spec.tag.startsWith('TMDB')
+        ? 'tmdb'
+        : 'external';
+    const isRunningThis =
+      activePreset === spec.preset ||
+      (activePreset === 'refresh_all_raw_payloads' && spec.preset === 'backfill_raw_payloads');
+
+    const card = node('div', `mining-card mining-card-${category}${isRunningThis ? ' is-running' : ''}`);
+    const head = node('div', 'mining-card-head');
+    head.append(
+      node('strong', '', spec.title),
+      isRunningThis
+        ? node('span', 'track-live-pill', 'ACTIVE')
+        : node('span', `mining-tag mining-tag-${category}`, spec.tag)
+    );
+
+    const progWrap = node('div', 'mining-progress-wrap');
+    const progRow = node('div', 'mining-progress-row');
+    progRow.append(
+      node('span', 'mining-stat', spec.stat),
+      node('strong', 'mining-pct', `${Number(spec.percent || 0).toFixed(spec.percent >= 10 || !spec.percent ? 1 : 2)}%`)
+    );
+    const bar = document.createElement('progress');
+    bar.className = `track-bar ${spec.barClass}${isRunningThis && (state.lastIngestionRun?.processed || 0) === 0 ? ' is-indeterminate' : ''}`;
+    bar.max = 100;
+    if (!(isRunningThis && (state.lastIngestionRun?.processed || 0) === 0)) {
+      bar.value = Math.max(0, Math.min(100, Number(spec.percent || 0)));
+    }
+    bar.setAttribute('aria-label', `${spec.title} progress`);
+    progWrap.append(progRow, bar);
+
+    const sub = node('small', 'mining-sub', spec.sub);
+    const btn = node(
+      'button',
+      isRunningThis
+        ? 'secondary-button mini-btn mining-start-btn banner-stop-btn'
+        : 'secondary-button mini-btn mining-start-btn',
+      isRunningThis ? 'Stop extraction ✕' : spec.btn
+    );
+    btn.type = 'button';
+    if (isRunningThis) {
+      btn.disabled = state.ingestionStatus === 'stopping';
+      btn.addEventListener('click', () => stopBatch());
+    } else {
       btn.disabled = state.ingestionRunning || state.exportRefreshRunning;
       btn.addEventListener('click', () => {
         const targetPreset = spec.overridePreset || spec.preset;
         if (elements.batchPreset) elements.batchPreset.value = targetPreset;
         startBatch();
       });
-      card.append(head, stat, sub, btn);
-      elements.miningHubGrid.append(card);
+    }
+    card.append(head, progWrap, sub, btn);
+    elements.miningHubGrid.append(card);
+  }
+}
+
+async function loadMiningHub(silent = true) {
+  if (!state.phase2ApiAvailable) return;
+  try {
+    state.lastMiningOverview = await requestJson('/api/mining/overview', { silent });
+    renderMiningHubCards();
+    renderExtractionProgressMatrix();
+    if (state.lastIngestionRun) {
+      renderActiveJobProgress(state.lastIngestionRun);
     }
   } catch {
     // Keep last rendered state on transient failure
@@ -265,6 +854,7 @@ async function loadMiningHub(silent = true) {
 }
 
 function renderIngestion(run, statuses, currentRecord, recentErrors) {
+  state.lastIngestionRun = run;
   const status = run.status || 'idle';
   elements.ingestionStatus.textContent = status.toUpperCase();
   elements.ingestionStatus.className = `status-badge ${status}`;
@@ -272,19 +862,26 @@ function renderIngestion(run, statuses, currentRecord, recentErrors) {
   state.ingestionRunning = status === 'running' || status === 'stopping';
   updateOperationButtons();
   updateActiveProgressTracks(run);
+  renderActiveJobProgress(run);
+  renderExtractionProgressMatrix();
+  renderMiningHubCards();
   elements.ingestionActivity.hidden = !state.ingestionRunning;
   if (state.ingestionRunning) {
-    const currentId = run.currentId || (currentRecord && currentRecord.tmdb_id);
-    const currentTitle = currentRecord && currentRecord.title;
+    const processed = Number(run.processed || 0);
+    const currentId = run.currentId || (processed > 0 && currentRecord && currentRecord.tmdb_id);
+    const currentTitle = processed > 0 && currentRecord && currentRecord.title;
+    const jobName = MINING_MODE_LABELS[run.mode] || 'EXTRACTION';
     elements.ingestionActivityLabel.textContent =
-      status === 'stopping' ? 'STOPPING' : 'EXTRACTION IN PROGRESS';
+      status === 'stopping' ? `STOPPING ${jobName.toUpperCase()}` : `${jobName.toUpperCase()} IN PROGRESS`;
     const mtypeTag = (run.mediaType || 'movie').toUpperCase();
     const formattedTitle =
-      currentTitle && currentTitle !== `TMDB #${currentId}`
-        ? `${currentTitle} · ${mtypeTag} #${currentId}`
-        : currentId
-          ? `${mtypeTag} #${currentId}`
-          : 'Preparing next TMDB request';
+      processed === 0
+        ? 'Preparing queue & connecting…'
+        : currentTitle && currentTitle !== `TMDB #${currentId}`
+          ? `${currentTitle} · ${mtypeTag} #${currentId}`
+          : currentId
+            ? `${mtypeTag} #${currentId}`
+            : 'Processing next batch…';
     elements.ingestionActivityDetail.textContent =
       `${formattedTitle} · ${formatNumber(run.stored)} stored this run`;
   }
@@ -370,7 +967,11 @@ function updateOperationButtons() {
   }
   if (elements.miningHubGrid) {
     for (const btn of elements.miningHubGrid.querySelectorAll('.mining-start-btn')) {
-      btn.disabled = state.ingestionRunning || state.exportRefreshRunning;
+      if (btn.classList.contains('banner-stop-btn')) {
+        btn.disabled = state.ingestionStatus !== 'running';
+      } else {
+        btn.disabled = state.ingestionRunning || state.exportRefreshRunning;
+      }
     }
   }
 }

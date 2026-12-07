@@ -36,7 +36,11 @@ async function loadOverview(silent = false, force = false) {
       elements.clusterStageNote.textContent = `${catalog.activeClusters} thematic clusters`;
     }
   }
+  state.lastOverviewProgress = payload.progress;
   renderProgress(payload.progress);
+  if (typeof renderExtractionProgressMatrix === 'function') {
+    renderExtractionProgressMatrix();
+  }
 }
 
 function renderProgress(progress) {

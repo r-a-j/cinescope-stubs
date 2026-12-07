@@ -3640,9 +3640,32 @@ class CatalogStore:
         tv_episodes_total = int(
             self.connection.execute("SELECT COUNT(*) FROM tv_episodes").fetchone()[0]
         )
+        tv_series_enriched = int(
+            self.connection.execute("SELECT COUNT(DISTINCT tmdb_id) FROM tv_seasons").fetchone()[0]
+        )
+        tv_series_total = cached_counts.get("tv_id_inventory") or int(
+            self.connection.execute(
+                "SELECT COUNT(*) FROM media_catalog WHERE media_type = 'tv' AND adult = 0"
+            ).fetchone()[0]
+        )
         deep_pages_done = int(
             self.connection.execute(
                 "SELECT COUNT(*) FROM enrichment_progress_state WHERE stage = 'deep_pages' AND status = 'fetched'"
+            ).fetchone()[0]
+        )
+        imdb_eligible = int(
+            self.connection.execute(
+                "SELECT COUNT(*) FROM media_catalog WHERE imdb_id IS NOT NULL"
+            ).fetchone()[0]
+        )
+        wikidata_eligible = int(
+            self.connection.execute(
+                "SELECT COUNT(*) FROM media_catalog WHERE wikidata_id IS NOT NULL"
+            ).fetchone()[0]
+        )
+        indexed_archive_titles = int(
+            self.connection.execute(
+                "SELECT COUNT(*) FROM (SELECT DISTINCT media_type, tmdb_id FROM media_translations UNION SELECT DISTINCT media_type, tmdb_id FROM media_lists UNION SELECT DISTINCT media_type, tmdb_id FROM media_images)"
             ).fetchone()[0]
         )
         momentum_total = int(
@@ -3651,45 +3674,64 @@ class CatalogStore:
         latest_momentum_row = self.connection.execute(
             "SELECT MAX(latest_date) FROM media_popularity_momentum"
         ).fetchone()
+
+        def _pct(done: int, total: int) -> float:
+            if total <= 0:
+                return 0.0
+            return round(min(100.0, (done / total) * 100.0), 2)
+
         return {
             "catalogTotal": catalog_total,
             "rawPayloads": {
                 "stored": raw_total,
                 "missing": max(0, catalog_total - raw_total),
-                "percent": round((raw_total / catalog_total) * 100.0, 2) if catalog_total else 0.0,
+                "percent": _pct(raw_total, catalog_total),
             },
             "normalizedArchives": {
                 "mediaLists": lists_links,
                 "uniqueLists": unique_lists,
                 "translations": translations_total,
                 "images": images_total,
+                "indexedTitles": indexed_archive_titles,
+                "total": raw_total,
+                "percent": _pct(indexed_archive_titles, raw_total),
             },
             "deepPages": {
                 "completedTitles": deep_pages_done,
+                "total": raw_total,
+                "percent": _pct(deep_pages_done, raw_total),
             },
             "imdbRatings": {
                 "stored": imdb_total,
+                "total": imdb_eligible,
+                "percent": _pct(imdb_total, imdb_eligible),
             },
             "wikidata": {
                 "stored": wikidata_total,
+                "total": wikidata_eligible,
+                "percent": _pct(wikidata_total, wikidata_eligible),
             },
             "collections": {
                 "enriched": collections_enriched,
                 "total": collections_total,
-                "percent": round((collections_enriched / collections_total) * 100.0, 2)
-                if collections_total
-                else 0.0,
+                "percent": _pct(collections_enriched, collections_total),
             },
             "people": {
                 "enriched": people_enriched,
                 "total": people_total,
+                "percent": _pct(people_enriched, people_total),
             },
             "tvSeasons": {
                 "seasons": tv_seasons_total,
                 "episodes": tv_episodes_total,
+                "enrichedSeries": tv_series_enriched,
+                "totalSeries": tv_series_total,
+                "percent": _pct(tv_series_enriched, tv_series_total),
             },
             "popularityMomentum": {
                 "tracked": momentum_total,
+                "total": catalog_total,
+                "percent": _pct(momentum_total, catalog_total),
                 "latestDate": latest_momentum_row[0] if latest_momentum_row else None,
             },
         }

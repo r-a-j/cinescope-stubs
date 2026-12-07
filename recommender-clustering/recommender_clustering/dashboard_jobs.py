@@ -191,6 +191,7 @@ class DashboardJobsMixin:
                 self.ingestion = {
                     "status": "running",
                     "mode": mode,
+                    "includeExisting": include_existing,
                     "mediaType": media_type,
                     "targetMediaType": media_type,
                     "target": limit,

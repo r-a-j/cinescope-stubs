@@ -453,34 +453,65 @@
               </div>
 
               <div class="pipeline-tab-pane" data-pipeline-pane="extraction">
-                <div class="pipeline-content">
-                  <div class="pipeline-track" aria-label="Research workflow stages">
-                    <div class="pipeline-stage stage-done">
-                      <span class="stage-node">✓</span>
-                      <div><strong>7 TMDB EXPORTS</strong><small>Movies, TV, People, Keywords…</small></div>
-                    </div>
-                    <div class="pipeline-stage" id="metadata-stage">
-                      <span class="stage-node">02</span>
-                      <div><strong>TMDB METADATA</strong><small id="metadata-stage-note">Ready to enrich</small></div>
-                    </div>
-                    <div class="pipeline-stage stage-done" id="feature-stage">
-                      <span class="stage-node">03</span>
-                      <div><strong>USER &amp; FEATURES</strong><small id="feature-stage-note">TF-IDF + SVD + Graph</small></div>
-                    </div>
-                    <div class="pipeline-stage" id="cluster-stage">
-                      <span class="stage-node">04</span>
-                      <div><strong>CLUSTER &amp; REC</strong><small id="cluster-stage-note">UMAP + HDBSCAN</small></div>
-                    </div>
+                <div class="pipeline-track pipeline-track-horizontal" aria-label="Research workflow stages">
+                  <div class="pipeline-stage stage-done">
+                    <span class="stage-node">✓</span>
+                    <div><strong>7 TMDB EXPORTS</strong><small>Movies, TV, People, Keywords…</small></div>
                   </div>
+                  <div class="pipeline-stage" id="metadata-stage">
+                    <span class="stage-node">02</span>
+                    <div><strong>TMDB METADATA</strong><small id="metadata-stage-note">Ready to enrich</small></div>
+                  </div>
+                  <div class="pipeline-stage stage-done" id="feature-stage">
+                    <span class="stage-node">03</span>
+                    <div><strong>USER &amp; FEATURES</strong><small id="feature-stage-note">TF-IDF + SVD + Graph</small></div>
+                  </div>
+                  <div class="pipeline-stage" id="cluster-stage">
+                    <span class="stage-node">04</span>
+                    <div><strong>CLUSTER &amp; REC</strong><small id="cluster-stage-note">UMAP + HDBSCAN</small></div>
+                  </div>
+                </div>
+
+                <div class="extraction-layout">
                   <div class="ingestion-controls">
                     <div class="ingestion-copy">
                       <strong id="ingestion-summary">No extraction running</strong>
-                      <span id="ingestion-detail">Enrich Movies, TV Series, or run any resumable deep-mining job.</span>
+                      <span id="ingestion-detail">Select any target scope below or click a progress track to queue it.</span>
                     </div>
+
+                    <div id="active-job-progress" class="active-job-progress" hidden>
+                      <div class="active-job-head">
+                        <span class="active-job-title-wrap">
+                          <span class="track-live-pill">ACTIVE</span>
+                          <strong id="active-job-label">Running extraction…</strong>
+                        </span>
+                        <strong id="active-job-percent" class="active-job-pct">0%</strong>
+                      </div>
+                      <progress id="active-job-bar" class="track-bar track-bar-combined" max="100" value="0" aria-label="Active extraction job progress"></progress>
+                      <div class="active-job-meta">
+                        <span id="active-job-counts">Preparing queue…</span>
+                        <span id="active-job-rate">—</span>
+                      </div>
+                    </div>
+
                     <div class="pipeline-options">
-                      <label class="option-field">
-                        <span>TARGET SCOPE</span>
-                        <select id="batch-preset" aria-label="Extraction scope">
+                      <div class="option-field scope-field">
+                        <span id="scope-picker-label">TARGET SCOPE</span>
+                        <div class="scope-picker" id="scope-picker">
+                          <button type="button" id="scope-picker-trigger" class="scope-picker-trigger" aria-haspopup="listbox" aria-expanded="false" aria-labelledby="scope-picker-label scope-picker-trigger">
+                            <span class="scope-trigger-main">
+                              <strong id="scope-trigger-title">All TV &amp; Movies</strong>
+                              <small id="scope-trigger-sub">Full Export (No limit)</small>
+                            </span>
+                            <span class="scope-trigger-progress">
+                              <span id="scope-trigger-pct" class="scope-trigger-pct">0%</span>
+                              <progress id="scope-trigger-bar" class="track-bar track-bar-combined" max="100" value="0" aria-hidden="true"></progress>
+                            </span>
+                            <span class="scope-trigger-caret" aria-hidden="true">▾</span>
+                          </button>
+                          <div id="scope-picker-panel" class="scope-picker-panel" role="listbox" aria-labelledby="scope-picker-label" tabindex="-1" hidden></div>
+                        </div>
+                        <select id="batch-preset" class="scope-native-select" aria-label="Extraction scope" tabindex="-1" aria-hidden="true">
                           <optgroup label="Core TMDB Catalog">
                             <option value="all_media" selected>All TV &amp; Movies · Full Export (No limit)</option>
                             <option value="all_movies">All Movies · Full Export (No limit)</option>
@@ -505,7 +536,7 @@
                             <option value="compute_momentum">Popularity Momentum · Compute 1d/7d velocity from local daily exports (0 API calls)</option>
                           </optgroup>
                         </select>
-                      </label>
+                      </div>
                       <div class="option-grid-2">
                         <label class="option-field">
                           <span>PACING</span>
@@ -529,6 +560,16 @@
                     <div class="batch-actions">
                       <button id="run-batch" class="primary-button" type="button">Start extraction <span>↗</span></button>
                       <button id="stop-batch" class="secondary-button" type="button" disabled>Stop extraction</button>
+                    </div>
+                  </div>
+
+                  <div class="option-progress-panel">
+                    <div class="section-mini-head">
+                      <strong>PER-OPTION PROGRESS (CLICK ANY TRACK TO SELECT SCOPE)</strong>
+                      <span id="option-progress-hint" class="subtle-count">Live coverage</span>
+                    </div>
+                    <div id="extraction-progress-grid" class="extraction-progress-grid">
+                      <div class="empty-inline">Loading option progress…</div>
                     </div>
                   </div>
                 </div>

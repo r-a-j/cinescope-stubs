@@ -136,6 +136,16 @@ if (elements.refreshMiningHubBtn) {
     loadMiningHub(false).catch((err) => showNotice(err.message));
   });
 }
+if (elements.batchPreset) {
+  elements.batchPreset.addEventListener('change', () => {
+    if (typeof renderExtractionProgressMatrix === 'function') {
+      renderExtractionProgressMatrix();
+    }
+  });
+}
+if (typeof initScopePicker === 'function') {
+  initScopePicker();
+}
 if (elements.includeCollectionToggle) {
   elements.includeCollectionToggle.addEventListener('change', () => {
     state.includeCollection = elements.includeCollectionToggle.checked;

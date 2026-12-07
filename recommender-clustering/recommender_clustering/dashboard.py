@@ -958,6 +958,8 @@ class DashboardHandler(DashboardReadHandlersMixin, BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(content)))
+        # Always revalidate so UI updates show up after a server restart without stale caches
+        self.send_header("Cache-Control", "no-cache")
         self._send_security_headers()
         self.end_headers()
         self.wfile.write(content)
