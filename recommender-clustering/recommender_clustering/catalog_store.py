@@ -14,6 +14,7 @@ from .models import (
     compute_blended_rating,
     compute_weighted_rating,
     evaluate_ds_eligibility,
+    is_spam_title,
 )
 
 if TYPE_CHECKING:
@@ -2380,6 +2381,55 @@ class CatalogStore:
                 self._set_dashboard_state("adult_hygiene_v1", "1")
         return removed
 
+    def purge_spam_content(self) -> int:
+        """Delete zero-vote TMDB SEO/support-scam spam titles and mark them rejected."""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        candidates = self.connection.execute(
+            """
+            SELECT media_type, tmdb_id, title, vote_count
+            FROM media_catalog
+            WHERE COALESCE(vote_count, 0) = 0
+              AND (
+                  title LIKE '%[[%' OR title LIKE '%]]%' OR title LIKE '%©%'
+                  OR title LIKE '%✈%' OR title LIKE '%📞%' OR title LIKE '%☎%'
+                  OR title LIKE '%【%' OR title LIKE '%800%' OR title LIKE '%833%'
+                  OR title LIKE '%844%' OR title LIKE '%855%' OR title LIKE '%866%'
+                  OR title LIKE '%877%' OR title LIKE '%888%' OR title LIKE '%+%'
+                  OR LOWER(title) LIKE '%helpline%' OR LOWER(title) LIKE '%guide%'
+              )
+            """
+        ).fetchall()
+        spam_keys = [
+            (str(mtype), int(tid))
+            for mtype, tid, title, vcnt in candidates
+            if is_spam_title(title, vote_count=vcnt if isinstance(vcnt, int) else 0)
+        ]
+        if not spam_keys:
+            return 0
+        with self._write_tx():
+            self.connection.executemany(
+                """
+                INSERT INTO ingestion_state (
+                    media_type, tmdb_id, status, attempts, error, updated_at
+                ) VALUES (?, ?, 'rejected', 1, 'Spam/junk title filtered', ?)
+                ON CONFLICT (media_type, tmdb_id) DO UPDATE SET
+                    status = 'rejected',
+                    error = 'Spam/junk title filtered',
+                    updated_at = excluded.updated_at
+                """,
+                [(mtype, tid, now_iso) for mtype, tid in spam_keys],
+            )
+            self.connection.executemany(
+                "DELETE FROM media_raw_payloads WHERE media_type = ? AND tmdb_id = ?",
+                spam_keys,
+            )
+            self.connection.executemany(
+                "DELETE FROM media_catalog WHERE media_type = ? AND tmdb_id = ?",
+                spam_keys,
+            )
+            self._bump_table_counts({"media_catalog": -len(spam_keys)})
+        return len(spam_keys)
+
     def select_candidate_movie_ids(
         self,
         *,
@@ -2577,6 +2627,7 @@ class CatalogStore:
             stranded_reset += self.reset_interrupted_fetches("movie")
             stranded_reset += self.reset_interrupted_fetches("tv")
         adult_purged = self.purge_adult_content()
+        spam_purged = self.purge_spam_content()
 
         if progress_cb:
             progress_cb(2, total_steps, "Reconciling media_catalog ↔ ingestion_state index…")
@@ -2641,6 +2692,7 @@ class CatalogStore:
             "backfilledFetchedState": backfilled,
             "phantomFetchedCleared": phantom_cleared,
             "adultPurged": adult_purged,
+            "spamPurged": spam_purged,
             "inventoryCompleteness": completeness,
         }
 
@@ -2665,6 +2717,9 @@ class CatalogStore:
         title = payload.get("title")
         if not isinstance(title, str) or not title.strip():
             raise ValueError(f"TMDB movie {tmdb_id} has no title")
+        vcnt = payload.get("vote_count")
+        if is_spam_title(title, vote_count=vcnt if isinstance(vcnt, int) else 0):
+            raise ValueError(f"TMDB movie {tmdb_id} rejected by spam/junk policy")
 
         retrieved_at = datetime.now(timezone.utc)
         fields = _extract_movie_fields(payload)
@@ -2768,6 +2823,9 @@ class CatalogStore:
         title = payload.get("name") or payload.get("original_name")
         if not isinstance(title, str) or not title.strip():
             raise ValueError(f"TMDB TV series {tmdb_id} has no name")
+        vcnt = payload.get("vote_count")
+        if is_spam_title(title, vote_count=vcnt if isinstance(vcnt, int) else 0):
+            raise ValueError(f"TMDB TV series {tmdb_id} rejected by spam/junk policy")
 
         retrieved_at = datetime.now(timezone.utc)
         fields = _extract_tv_fields(payload)
@@ -3355,9 +3413,11 @@ class CatalogStore:
         pages_fetched: int = 1,
         total_pages: int = 1,
         error: str | None = None,
+        in_tx: bool = False,
     ) -> None:
         now = datetime.now(timezone.utc).isoformat()
-        with self._write_tx():
+        ctx = nullcontext(self.connection) if in_tx else self._write_tx()
+        with ctx:
             self.connection.execute(
                 """
                 INSERT INTO enrichment_progress_state (
@@ -3467,7 +3527,13 @@ class CatalogStore:
                 ),
             )
 
-    def store_tv_season_details(self, tmdb_id: int, payload: dict[str, Any]) -> int:
+    def store_tv_season_details(
+        self,
+        tmdb_id: int,
+        payload: dict[str, Any],
+        *,
+        in_tx: bool = False,
+    ) -> int:
         snum = payload.get("season_number")
         if isinstance(snum, bool) or not isinstance(snum, int) or snum < 0:
             raise ValueError(f"TV {tmdb_id} season payload missing valid season_number")
@@ -3476,8 +3542,42 @@ class CatalogStore:
         vavg = payload.get("vote_average")
         vavg_val = float(vavg) if isinstance(vavg, (int, float)) and not isinstance(vavg, bool) else None
         ep_count = len(episodes)
-        ep_added = 0
-        with self._write_tx():
+        ep_rows: list[tuple[Any, ...]] = []
+        for ep in episodes:
+            if not isinstance(ep, dict):
+                continue
+            enum = ep.get("episode_number")
+            if isinstance(enum, bool) or not isinstance(enum, int) or enum < 0:
+                continue
+            rt = ep.get("runtime")
+            rt_val = int(rt) if isinstance(rt, int) and not isinstance(rt, bool) and rt >= 0 else None
+            eva = ep.get("vote_average")
+            eva_val = float(eva) if isinstance(eva, (int, float)) and not isinstance(eva, bool) else None
+            evc = ep.get("vote_count")
+            evc_val = int(evc) if isinstance(evc, int) and not isinstance(evc, bool) and evc >= 0 else None
+            guests = ep.get("guest_stars") if isinstance(ep.get("guest_stars"), list) else []
+            guest_slim = [
+                {"id": g.get("id"), "name": g.get("name"), "character": g.get("character")}
+                for g in guests[:12]
+                if isinstance(g, dict) and isinstance(g.get("id"), int)
+            ]
+            ep_rows.append(
+                (
+                    tmdb_id,
+                    snum,
+                    enum,
+                    ep.get("name") if isinstance(ep.get("name"), str) else None,
+                    ep.get("overview").strip()[:2000] if isinstance(ep.get("overview"), str) and ep.get("overview").strip() else None,
+                    ep.get("air_date") if isinstance(ep.get("air_date"), str) else None,
+                    rt_val,
+                    eva_val,
+                    evc_val,
+                    ep.get("still_path") if isinstance(ep.get("still_path"), str) else None,
+                    json.dumps(guest_slim, ensure_ascii=False, separators=(",", ":")) if guest_slim else None,
+                )
+            )
+        ctx = nullcontext(self.connection) if in_tx else self._write_tx()
+        with ctx:
             self.connection.execute(
                 """
                 INSERT OR REPLACE INTO tv_seasons (
@@ -3497,46 +3597,17 @@ class CatalogStore:
                     now,
                 ),
             )
-            for ep in episodes:
-                if not isinstance(ep, dict):
-                    continue
-                enum = ep.get("episode_number")
-                if isinstance(enum, bool) or not isinstance(enum, int) or enum < 0:
-                    continue
-                rt = ep.get("runtime")
-                rt_val = int(rt) if isinstance(rt, int) and not isinstance(rt, bool) and rt >= 0 else None
-                eva = ep.get("vote_average")
-                eva_val = float(eva) if isinstance(eva, (int, float)) and not isinstance(eva, bool) else None
-                evc = ep.get("vote_count")
-                evc_val = int(evc) if isinstance(evc, int) and not isinstance(evc, bool) and evc >= 0 else None
-                guests = ep.get("guest_stars") if isinstance(ep.get("guest_stars"), list) else []
-                guest_slim = [
-                    {"id": g.get("id"), "name": g.get("name"), "character": g.get("character")}
-                    for g in guests[:12]
-                    if isinstance(g, dict) and isinstance(g.get("id"), int)
-                ]
-                ep_added += self.connection.execute(
+            if ep_rows:
+                self.connection.executemany(
                     """
                     INSERT OR REPLACE INTO tv_episodes (
                         tmdb_id, season_number, episode_number, name, overview,
                         air_date, runtime, vote_average, vote_count, still_path, guest_stars_json
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (
-                        tmdb_id,
-                        snum,
-                        enum,
-                        ep.get("name") if isinstance(ep.get("name"), str) else None,
-                        ep.get("overview").strip()[:2000] if isinstance(ep.get("overview"), str) and ep.get("overview").strip() else None,
-                        ep.get("air_date") if isinstance(ep.get("air_date"), str) else None,
-                        rt_val,
-                        eva_val,
-                        evc_val,
-                        ep.get("still_path") if isinstance(ep.get("still_path"), str) else None,
-                        json.dumps(guest_slim, ensure_ascii=False, separators=(",", ":")) if guest_slim else None,
-                    ),
-                ).rowcount
-        return ep_added
+                    ep_rows,
+                )
+        return len(ep_rows)
 
     def upsert_imdb_ratings_batch(self, rows: list[tuple[str, float, int, str]]) -> int:
         if not rows:
@@ -3645,6 +3716,12 @@ class CatalogStore:
                 "SELECT COUNT(*) FROM collections WHERE details_fetched_at IS NOT NULL"
             ).fetchone()[0]
         )
+        collections_not_found = int(
+            self.connection.execute(
+                "SELECT COUNT(*) FROM enrichment_progress_state WHERE stage = 'collection_details' AND status = 'not_found'"
+            ).fetchone()[0]
+        )
+        collections_checked = min(collections_total, collections_enriched + collections_not_found)
         people_total = cached_counts.get("people") or int(
             self.connection.execute("SELECT COUNT(*) FROM people").fetchone()[0]
         )
@@ -3661,6 +3738,11 @@ class CatalogStore:
         )
         tv_series_enriched = int(
             self.connection.execute("SELECT COUNT(DISTINCT tmdb_id) FROM tv_seasons").fetchone()[0]
+        )
+        tv_series_not_found = int(
+            self.connection.execute(
+                "SELECT COUNT(*) FROM enrichment_progress_state WHERE stage = 'tv_seasons' AND status = 'not_found'"
+            ).fetchone()[0]
         )
         tv_series_total = cached_counts.get("tv_id_inventory") or int(
             self.connection.execute(
@@ -3689,10 +3771,11 @@ class CatalogStore:
                 ).fetchone()[0]
             )
         else:
-            # Avoid scanning millions of archive rows on large catalogs; estimate from cached/indexed counts
-            cached_arch = self.get_dashboard_state("indexed_archive_titles")
-            indexed_archive_titles = int(cached_arch) if cached_arch and cached_arch.isdigit() else min(
-                raw_total, max(0, int(raw_total * 0.76))
+            # Fast indexed count of titles processed by Local Raw JSON Re-Index
+            indexed_archive_titles = int(
+                self.connection.execute(
+                    "SELECT COUNT(*) FROM enrichment_progress_state WHERE stage = 'local_reindex' AND status = 'fetched'"
+                ).fetchone()[0]
             )
         momentum_total = int(
             self.connection.execute("SELECT COUNT(*) FROM media_popularity_momentum").fetchone()[0]
@@ -3704,7 +3787,10 @@ class CatalogStore:
         def _pct(done: int, total: int) -> float:
             if total <= 0:
                 return 0.0
-            return round(min(100.0, (done / total) * 100.0), 2)
+            if done >= total:
+                return 100.0
+            raw_pct = (done / total) * 100.0
+            return round(min(99.99, raw_pct), 2)
 
         return {
             "catalogTotal": catalog_total,
@@ -3739,8 +3825,10 @@ class CatalogStore:
             },
             "collections": {
                 "enriched": collections_enriched,
+                "notFound": collections_not_found,
+                "checked": collections_checked,
                 "total": collections_total,
-                "percent": _pct(collections_enriched, collections_total),
+                "percent": _pct(collections_checked, collections_total),
             },
             "people": {
                 "enriched": people_enriched,
@@ -3751,8 +3839,9 @@ class CatalogStore:
                 "seasons": tv_seasons_total,
                 "episodes": tv_episodes_total,
                 "enrichedSeries": tv_series_enriched,
+                "notFoundSeries": tv_series_not_found,
                 "totalSeries": tv_series_total,
-                "percent": _pct(tv_series_enriched, tv_series_total),
+                "percent": _pct(tv_series_enriched + tv_series_not_found, tv_series_total),
             },
             "popularityMomentum": {
                 "tracked": momentum_total,

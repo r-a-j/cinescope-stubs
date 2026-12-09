@@ -202,6 +202,11 @@ if (elements.retryFailedBtn) {
 if (elements.inspectMissedBtn) {
   elements.inspectMissedBtn.addEventListener('click', openRecoveryInspector);
 }
+if (elements.cleanSpamBtn) {
+  elements.cleanSpamBtn.addEventListener('click', () => {
+    void triggerCleanSpam();
+  });
+}
 if (elements.healDbBtn) {
   elements.healDbBtn.addEventListener('click', openHealConfirmDialog);
 }
@@ -316,27 +321,27 @@ async function pollLiveStatus() {
     }
     await Promise.all(tasks);
 
-    if (state.exportRefreshRunning && state.pollTick % 2 === 0 && state.activeSection === 'pipeline') {
+    if (state.exportRefreshRunning && state.activeView === 'pipeline') {
       await loadExportsHub();
     } else if (prevExport && !state.exportRefreshRunning) {
       await Promise.all([
         loadOverview(true, true),
         refreshExport(true),
-        loadActiveSectionData(state.activeSection, true)
+        loadActiveSectionData(state.activeView, true)
       ]);
     }
 
-    if (state.ingestionRunning && state.pollTick % 5 === 0) {
-      if (state.activeSection === 'run-logs') {
+    if (state.ingestionRunning && state.pollTick % 2 === 0) {
+      if (state.activeView === 'run-logs') {
         await loadRunLogs(true);
-      } else if (state.activeSection === 'pipeline') {
+      } else if (state.activeView === 'pipeline') {
         await loadMiningHub(true, true);
       }
     } else if (prevIngestion && !state.ingestionRunning) {
       await Promise.all([
         loadOverview(true, true),
         loadUserProfile(false),
-        loadActiveSectionData(state.activeSection, true)
+        loadActiveSectionData(state.activeView, true)
       ]);
     }
   } catch {

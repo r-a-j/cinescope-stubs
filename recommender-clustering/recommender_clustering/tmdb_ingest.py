@@ -39,7 +39,7 @@ TV_APPEND_TO_RESPONSE = (
 )
 RETRYABLE_HTTP_STATUSES = frozenset({408, 425, 429})
 MAX_CONSECUTIVE_TRANSPORT_FAILURES = 5
-MAX_CONCURRENT_WORKERS = 16
+MAX_CONCURRENT_WORKERS = 24
 USER_AGENT = "CineScopeRecommenderResearch/0.2"
 
 
@@ -47,7 +47,7 @@ def recommend_worker_count(requests_per_second: float, *, stop_on_error: bool = 
     """Choose concurrent HTTP worker count based on pacing (tuned for multi-core + keep-alive)."""
     if stop_on_error:
         return 1
-    return min(MAX_CONCURRENT_WORKERS, max(4, int(round(requests_per_second * 0.5))))
+    return min(MAX_CONCURRENT_WORKERS, max(4, int(round(requests_per_second * 0.6))))
 
 
 class TmdbApiError(RuntimeError):
@@ -75,7 +75,11 @@ def is_non_retryable_payload_error(error: Exception) -> bool:
     if not isinstance(error, ValueError):
         return False
     msg = str(error)
-    return "has no title" in msg or "has no name" in msg
+    return (
+        "has no title" in msg
+        or "has no name" in msg
+        or "rejected by spam/junk policy" in msg
+    )
 
 
 def load_access_token(env_file: Path | None) -> str:

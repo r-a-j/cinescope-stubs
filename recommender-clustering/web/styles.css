@@ -100,7 +100,8 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
 }
 .nav-link:hover, .nav-link.active { background: #1a1a1a; color: var(--brand-primary-soft); }
 .nav-link.active { border-color: #4a2225; }
-.nav-icon { width: 16px; color: #888888; font-size: 15px; text-align: center; }
+.nav-icon { width: 16px; color: #888888; font-size: 15px; text-align: center; flex: 0 0 16px; }
+.nav-icon-img { height: 16px; display: block; object-fit: contain; border-radius: 3px; }
 .nav-link.active .nav-icon { color: var(--brand-primary); }
 .sidebar-bottom { margin-top: auto; }
 .local-card { display: flex; gap: 10px; align-items: flex-start; padding: 12px 10px; border: 1px solid #303030; border-radius: 7px; background: #121212; }

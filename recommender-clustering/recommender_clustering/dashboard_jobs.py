@@ -1006,6 +1006,7 @@ class DashboardJobsMixin:
                     "currentKind": first_kind,
                     "currentLabel": EXPORT_LABELS.get(first_kind, first_kind),
                     "completedCount": 0,
+                    "completedKinds": [],
                     "totalCount": total_count,
                     "itemProgress": 0.0,
                     "itemDetail": "Preparing download…",
@@ -1206,6 +1207,7 @@ class DashboardJobsMixin:
         preflight: dict[str, tuple[Any, Path, int]] = {}
         movie_preflight_pair: tuple[Any, Path, Any, Path] | None = None
         batch_store: CatalogStore | None = None
+        completed_kinds: list[str] = []
         try:
             if is_all:
                 run_ctx.info("Preflighting all 7 exports before database changes…")
@@ -1218,8 +1220,9 @@ class DashboardJobsMixin:
                                 "currentKind": kind,
                                 "currentLabel": label,
                                 "completedCount": pre_idx,
-                                "itemProgress": 0.25,
-                                "itemDetail": f"Downloading & validating {label}…",
+                                "completedKinds": list(completed_kinds),
+                                "itemProgress": 0.2,
+                                "itemDetail": f"Checking / downloading {label}…",
                             }
                         )
                     if kind == ExportKind.MOVIE.value:
@@ -1235,20 +1238,40 @@ class DashboardJobsMixin:
                             movie_previous,
                             movie_previous_path,
                         )
+                        with self.ingestion_lock:
+                            self.export_refresh.update(
+                                {
+                                    "itemProgress": 0.65,
+                                    "itemDetail": f"Validating {movie_current_path.name}…",
+                                }
+                            )
+                        validated_movies = validate_export_file(
+                            movie_current_path, ExportKind.MOVIE.value
+                        )
                         preflight[ExportKind.MOVIE.value] = (
                             movie_current,
                             movie_current_path,
-                            validate_export_file(movie_current_path, ExportKind.MOVIE.value),
+                            validated_movies,
                         )
                     else:
                         snap_date, snap_path, validated_count = resolve_and_download_latest_single(
                             self.export_directory, export_kind=kind
                         )
                         preflight[kind] = (snap_date, snap_path, validated_count)
+                    completed_kinds.append(kind)
+                    with self.ingestion_lock:
+                        self.export_refresh.update(
+                            {
+                                "completedCount": pre_idx + 1,
+                                "completedKinds": list(completed_kinds),
+                                "itemProgress": 1.0,
+                            }
+                        )
                 run_ctx.info("All 7 exports preflighted successfully; starting atomic database sync…")
                 batch_store = CatalogStore(self.database_path)
                 batch_store.connection.execute("BEGIN")
 
+            completed_kinds = []
             for idx, kind in enumerate(kinds):
                 label = EXPORT_LABELS.get(kind, kind)
                 validated_total = preflight[kind][2] if is_all and kind in preflight else 0
@@ -1259,6 +1282,7 @@ class DashboardJobsMixin:
                             "currentKind": kind,
                             "currentLabel": label,
                             "completedCount": idx,
+                            "completedKinds": list(completed_kinds),
                             "itemProgress": 0.05,
                             "itemDetail": (
                                 f"Preparing {validated_total:,} {label} rows…"
@@ -1355,6 +1379,7 @@ class DashboardJobsMixin:
                             f"[{idx + 1}/{len(kinds)}] Synced {label}: {count:,} rows ({snap_path.name})",
                             metrics={"completedExports": idx + 1, "totalExports": len(kinds)},
                         )
+                completed_kinds.append(kind)
 
             if batch_store is not None:
                 batch_store.connection.commit()
@@ -1715,5 +1740,25 @@ class DashboardJobsMixin:
             }
         except Exception as err:
             run_ctx.error("Catalog integrity heal failed", exc=err)
+            run_ctx.finish("failed", error_message=str(err))
+            raise
+
+    def clean_spam_records(self) -> dict[str, Any]:
+        run_ctx = self.run_logger.start_run(
+            "diagnostics",
+            "Clean TMDB Spam & Junk Catalog Records",
+            params={"action": "purge_spam_content"},
+        )
+        try:
+            store = CatalogStore(self.database_path, write_lock=self.db_write_lock)
+            try:
+                removed = store.purge_spam_content()
+            finally:
+                store.close()
+            self.invalidate_caches()
+            run_ctx.finish("completed", metrics={"spamPurged": removed})
+            return {"removed": removed, "runId": run_ctx.run_id}
+        except Exception as err:
+            run_ctx.error("Spam cleanup failed", exc=err)
             run_ctx.finish("failed", error_message=str(err))
             raise

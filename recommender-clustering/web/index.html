@@ -31,7 +31,7 @@
         <nav class="side-nav" aria-label="Workspace sections">
           <a class="nav-link active" href="#overview" data-section="overview"><span class="nav-icon">◫</span>Overview</a>
           <a class="nav-link" href="#catalog" data-section="catalog"><span class="nav-icon">▤</span>Movie &amp; TV catalog</a>
-          <a class="nav-link" href="#user-lab" data-section="user-lab"><span class="nav-icon">♥</span>CineScope user</a>
+          <a class="nav-link" href="#user-lab" data-section="user-lab"><img class="nav-icon nav-icon-img" src="/assets/brand/favicon.png" alt="">CineScope user</a>
           <a class="nav-link" href="#clusters" data-section="clusters"><span class="nav-icon">✦</span>Cluster galaxy</a>
           <a class="nav-link" href="#recommender" data-section="recommender"><span class="nav-icon">◎</span>Recommender lab</a>
           <a class="nav-link" href="#pipeline" data-section="pipeline"><span class="nav-icon">⟳</span>Ingestion &amp; exports</a>
@@ -453,25 +453,6 @@
               </div>
 
               <div class="pipeline-tab-pane" data-pipeline-pane="extraction">
-                <div class="pipeline-track pipeline-track-horizontal" aria-label="Research workflow stages">
-                  <div class="pipeline-stage stage-done">
-                    <span class="stage-node">✓</span>
-                    <div><strong>7 TMDB EXPORTS</strong><small>Movies, TV, People, Keywords…</small></div>
-                  </div>
-                  <div class="pipeline-stage" id="metadata-stage">
-                    <span class="stage-node">02</span>
-                    <div><strong>TMDB METADATA</strong><small id="metadata-stage-note">Ready to enrich</small></div>
-                  </div>
-                  <div class="pipeline-stage stage-done" id="feature-stage">
-                    <span class="stage-node">03</span>
-                    <div><strong>USER &amp; FEATURES</strong><small id="feature-stage-note">TF-IDF + SVD + Graph</small></div>
-                  </div>
-                  <div class="pipeline-stage" id="cluster-stage">
-                    <span class="stage-node">04</span>
-                    <div><strong>CLUSTER &amp; REC</strong><small id="cluster-stage-note">UMAP + HDBSCAN</small></div>
-                  </div>
-                </div>
-
                 <div class="extraction-layout">
                   <div class="ingestion-controls">
                     <div class="ingestion-copy">
@@ -633,6 +614,7 @@
                   <div class="integrity-actions">
                     <button id="retry-failed-btn" class="secondary-button mini-btn" type="button" disabled>Retry failed (0) ↻</button>
                     <button id="inspect-missed-btn" class="secondary-button mini-btn" type="button">Inspect missed / failed ↗</button>
+                    <button id="clean-spam-btn" class="secondary-button mini-btn" type="button">Clean spam / junk ✕</button>
                     <button id="heal-db-btn" class="secondary-button mini-btn" type="button">Verify &amp; heal DB ✓</button>
                   </div>
                 </div>

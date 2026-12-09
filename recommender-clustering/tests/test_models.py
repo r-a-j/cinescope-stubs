@@ -11,6 +11,7 @@ from recommender_clustering import (
     compute_weighted_rating,
     evaluate_ds_eligibility,
 )
+from recommender_clustering.models import is_spam_title
 
 
 class MediaKeyTests(unittest.TestCase):
@@ -198,6 +199,48 @@ class InteractionEventTests(unittest.TestCase):
                 SignalType.MARKED_WATCHED,
                 datetime(2026, 11, 26),
             )
+
+
+class SpamTitleFilterTests(unittest.TestCase):
+    def test_detects_tmdb_seo_spam_without_false_positives(self) -> None:
+        self.assertTrue(is_spam_title("[[~#Quick@Guide]]©Does Priceline Work 24/7?", vote_count=0))
+        self.assertTrue(is_spam_title("+𝟏.(800).228.2760 WestJet Airlines YKA Terminal", vote_count=0))
+        self.assertTrue(is_spam_title("✈ FAQ'S~GuiDe™]] 🐾*How to Speak Directly with At Aegean Airlines Representative", vote_count=0))
+        self.assertFalse(is_spam_title("1-800-Hot-Nite", vote_count=12))
+        self.assertFalse(is_spam_title("Customer Service From Hell", vote_count=0))
+        self.assertFalse(is_spam_title("王立群读《史记》", vote_count=0))
+
+    def test_purge_spam_content_removes_and_marks_rejected(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from recommender_clustering.catalog_store import CatalogStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = CatalogStore(Path(tmp) / "test.sqlite3")
+            try:
+                store.store_movie({"id": 100, "title": "Real Film", "vote_count": 5, "adult": False})
+                with store._write_tx():
+                    store.connection.execute(
+                        "INSERT INTO media_catalog (media_type, tmdb_id, title, vote_count, adult, fetched_at) VALUES ('movie', 1871634, '[[~#Quick@Guide]]©Does Priceline Work 24/7?', 0, 0, '2026-12-09T00:00:00+00:00')"
+                    )
+                removed = store.purge_spam_content()
+                self.assertEqual(removed, 1)
+                self.assertIsNone(
+                    store.connection.execute(
+                        "SELECT 1 FROM media_catalog WHERE media_type='movie' AND tmdb_id=1871634"
+                    ).fetchone()
+                )
+                st = store.connection.execute(
+                    "SELECT status FROM ingestion_state WHERE media_type='movie' AND tmdb_id=1871634"
+                ).fetchone()
+                self.assertEqual(st[0], "rejected")
+                self.assertIsNotNone(
+                    store.connection.execute(
+                        "SELECT 1 FROM media_catalog WHERE media_type='movie' AND tmdb_id=100"
+                    ).fetchone()
+                )
+            finally:
+                store.close()
 
 
 if __name__ == "__main__":

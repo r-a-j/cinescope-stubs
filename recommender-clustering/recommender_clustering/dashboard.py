@@ -177,6 +177,7 @@ class DashboardServer(DashboardJobsMixin, ThreadingHTTPServer):
             "currentKind": None,
             "currentLabel": None,
             "completedCount": 0,
+            "completedKinds": [],
             "totalCount": 0,
             "startedAt": None,
             "finishedAt": None,
@@ -675,6 +676,14 @@ class DashboardHandler(DashboardReadHandlersMixin, BaseHTTPRequestHandler):
             return
         if request_path == "/api/diagnostics/heal":
             self._handle_post_diagnostics_heal()
+            return
+        if request_path == "/api/diagnostics/clean-spam":
+            try:
+                result = self.server.clean_spam_records()
+            except (sqlite3.Error, OSError) as error:
+                self._send_json(500, {"error": f"Spam cleanup failed: {error}"})
+                return
+            self._send_json(200, result)
             return
         if request_path != "/api/ingestion/start":
             self._send_json(404, {"error": "Not found"})

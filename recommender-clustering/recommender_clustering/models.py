@@ -2,6 +2,8 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from enum import Enum
 import math
+import re
+import unicodedata
 from uuid import UUID, uuid4
 
 
@@ -307,3 +309,27 @@ class InteractionEvent:
         ):
             raise ValueError("rewatch_count must be a non-negative integer or None")
         _require_aware_datetime(self.occurred_at, "occurred_at")
+
+
+_SPAM_TITLE_PATTERNS = (
+    re.compile(r"(?:\+?1[-.\s]?)?\(?8(?:00|33|44|55|66|77|88)\)?[-.\s]*\d{3}[-.\s]*\d{4}"),
+    re.compile(
+        r"(?:\[\[|\]\]|@#).{0,60}(?:guide|help|faq|support|service|airline|airways|cruise|priceline|expedia|crypto|wallet|refund|24/7|representative)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:✈|🐾|📞|☎|©).{0,60}(?:faq|guide|speak directly|representative|customer service|helpline|24/7|booking process)",
+        re.IGNORECASE,
+    ),
+    re.compile(r"~#?\s*quick\s*@\s*guide", re.IGNORECASE),
+)
+
+
+def is_spam_title(title: str | None, *, vote_count: int | None = None) -> bool:
+    """Return True for zero-vote TMDB SEO/support-scam spam titles."""
+    if not isinstance(title, str) or not title.strip():
+        return False
+    if vote_count is not None and vote_count > 0:
+        return False
+    normalized = unicodedata.normalize("NFKC", title)
+    return any(pattern.search(normalized) for pattern in _SPAM_TITLE_PATTERNS)

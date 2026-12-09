@@ -1,20 +1,52 @@
 // ==========================================
 // 7 DAILY EXPORTS HUB & INGESTION PIPELINE
 // ==========================================
+function syncExportStatusIndicators(refresh) {
+  state.lastExportRefresh = refresh || null;
+  state.exportRefreshRunning = refresh?.status === 'running';
+  if (elements.ingestionStatus && !state.ingestionRunning) {
+    if (state.exportRefreshRunning) {
+      elements.ingestionStatus.textContent = 'SYNCING EXPORTS';
+      elements.ingestionStatus.className = 'status-badge running';
+    } else if (state.ingestionStatus) {
+      elements.ingestionStatus.textContent = state.ingestionStatus.toUpperCase();
+      elements.ingestionStatus.className = `status-badge ${state.ingestionStatus}`;
+    }
+  }
+  if (elements.ingestionActivity && !state.ingestionRunning) {
+    elements.ingestionActivity.hidden = !state.exportRefreshRunning;
+    if (elements.bannerStopBtn) elements.bannerStopBtn.hidden = true;
+    if (state.exportRefreshRunning && refresh) {
+      const stepNum = Math.min(refresh.totalCount || 7, (refresh.completedCount || 0) + 1);
+      const stageText = refresh.phase === 'preflight' ? 'Downloading & validating' : 'Importing into SQLite';
+      if (elements.ingestionActivityLabel) {
+        elements.ingestionActivityLabel.textContent = 'DAILY EXPORTS SYNC IN PROGRESS';
+      }
+      if (elements.ingestionActivityDetail) {
+        elements.ingestionActivityDetail.textContent = `${stageText} (${stepNum}/${refresh.totalCount || 1}): ${refresh.currentLabel || refresh.exportKind || ''}${refresh.itemDetail ? ` · ${refresh.itemDetail}` : ''}`;
+      }
+    }
+  }
+  updateOperationButtons();
+}
+
 async function loadExportsHub() {
   if (!elements.exportsHubGrid || !state.phase2ApiAvailable) return;
   try {
     const payload = await requestJson('/api/exports', { silent: true });
+    syncExportStatusIndicators(payload.refresh);
     const isRunning = payload.refresh?.status === 'running';
     const activeKind = payload.refresh?.exportKind;
     const phase = payload.refresh?.phase || 'importing';
     const currentKind = payload.refresh?.currentKind;
     const currentLabel = payload.refresh?.currentLabel;
     const completedCount = payload.refresh?.completedCount || 0;
+    const completedKinds = Array.isArray(payload.refresh?.completedKinds)
+      ? payload.refresh.completedKinds
+      : null;
     const totalCount = payload.refresh?.totalCount || 7;
     const itemProgress = Math.max(0, Math.min(1, Number(payload.refresh?.itemProgress || 0)));
     const itemDetail = payload.refresh?.itemDetail || '';
-    state.lastExportRefresh = payload.refresh || null;
     if (elements.syncAllExportsBtn) {
       elements.syncAllExportsBtn.disabled = isRunning || state.ingestionRunning;
       const stepNum = Math.min(totalCount, completedCount + 1);
@@ -75,7 +107,10 @@ async function loadExportsHub() {
         (activeKind === exp.exportKind ||
           (activeKind === 'all_entities' && currentKind === exp.exportKind));
       const syncedInAll =
-        isRunning && activeKind === 'all_entities' && idx < completedCount;
+        isRunning &&
+        activeKind === 'all_entities' &&
+        !thisRunning &&
+        (completedKinds ? completedKinds.includes(exp.exportKind) : idx < completedCount);
       const queuedInAll =
         isRunning &&
         activeKind === 'all_entities' &&
@@ -281,7 +316,10 @@ function buildOptionProgressGroups() {
           total: m.catalogTotal || 0,
           percent: raw.percent || 0,
           barClass: 'track-bar-movie',
-          detail: `${formatNumber(raw.stored || 0)} / ${formatNumber(m.catalogTotal || 0)} saved`
+          detail:
+            (raw.missing || 0) > 0
+              ? `${formatNumber(raw.stored || 0)} / ${formatNumber(m.catalogTotal || 0)} (${formatNumber(raw.missing)} left)`
+              : `${formatNumber(raw.stored || 0)} / ${formatNumber(m.catalogTotal || 0)} saved`
         },
         {
           preset: 'reindex_raw_payloads',
@@ -309,20 +347,22 @@ function buildOptionProgressGroups() {
         {
           preset: 'mine_collections',
           label: 'Collection Details',
-          done: col.enriched || 0,
+          done: col.checked !== undefined ? col.checked : col.enriched || 0,
           total: col.total || 0,
           percent: col.percent || 0,
           barClass: 'track-bar-movie',
-          detail: `${formatNumber(col.enriched || 0)} / ${formatNumber(col.total || 0)} collections`
+          detail: col.notFound
+            ? `${formatNumber(col.enriched || 0)} / ${formatNumber(col.total || 0)} (${formatNumber(col.notFound)} 404)`
+            : `${formatNumber(col.enriched || 0)} / ${formatNumber(col.total || 0)} collections`
         },
         {
           preset: 'mine_tv_seasons',
           label: 'TV Seasons & Episodes',
-          done: tvS.enrichedSeries || 0,
+          done: (tvS.enrichedSeries || 0) + (tvS.notFoundSeries || 0),
           total: tvS.totalSeries || 0,
           percent: tvS.percent || 0,
           barClass: 'track-bar-tv',
-          detail: `${formatNumber(tvS.seasons || 0)} seasons · ${formatNumber(tvS.episodes || 0)} eps`
+          detail: `${formatNumber(tvS.enrichedSeries || 0)} / ${formatNumber(tvS.totalSeries || 0)} series · ${formatNumber(tvS.seasons || 0)} seasons`
         },
         {
           preset: 'mine_people',
@@ -345,7 +385,9 @@ function buildOptionProgressGroups() {
           total: imdb.total || 0,
           percent: imdb.percent || 0,
           barClass: 'track-bar-tv',
-          detail: `${formatNumber(imdb.stored || 0)} / ${formatNumber(imdb.total || 0)} matched`
+          detail: imdb.stored
+            ? `TSV synced · ${formatNumber(imdb.stored)} / ${formatNumber(imdb.total || 0)} rated`
+            : `0 / ${formatNumber(imdb.total || 0)} IMDb IDs`
         },
         {
           preset: 'mine_wikidata',
@@ -399,12 +441,16 @@ function renderActiveJobProgress(run) {
   const processed = Number(run.processed || 0);
   const stored = Number(run.stored || 0);
   const total = run.target || (matchedItem && matchedItem.total) || 0;
+  const liveDone = matchedItem
+    ? matchedItem.done > 0
+      ? matchedItem.done
+      : processed
+    : processed;
   let pct = 0;
   if (activePreset === 'refresh_all_raw_payloads' && total > 0) {
     pct = Math.min(100, (processed / total) * 100);
   } else if (matchedItem && matchedItem.total > 0) {
-    const liveDone = Math.min(matchedItem.total, matchedItem.done);
-    pct = Math.min(100, (liveDone / matchedItem.total) * 100);
+    pct = Math.min(100, (Math.min(matchedItem.total, liveDone) / matchedItem.total) * 100);
   } else if (total > 0) {
     pct = Math.min(100, (processed / total) * 100);
   }
@@ -435,7 +481,7 @@ function renderActiveJobProgress(run) {
   if (elements.activeJobCounts) {
     elements.activeJobCounts.textContent = isPreparing
       ? 'Scanning SQLite queue & preparing first batch…'
-      : `Attempted ${formatNumber(processed)} · stored ${formatNumber(stored)}${matchedItem && matchedItem.total ? ` · overall ${formatNumber(matchedItem.done)} / ${formatNumber(matchedItem.total)}` : ''}`;
+      : `Attempted ${formatNumber(processed)} · stored ${formatNumber(stored)}${matchedItem && matchedItem.total ? ` · overall ${formatNumber(liveDone)} / ${formatNumber(matchedItem.total)}` : ''}`;
   }
   if (elements.activeJobRate) {
     elements.activeJobRate.textContent = rateText;
@@ -474,7 +520,7 @@ function renderExtractionProgressMatrix() {
       if (isRunningThis) {
         titleWrap.append(node('span', 'track-live-pill', 'ACTIVE'));
       }
-      const pctLabel = node('span', 'option-progress-pct', `${Number(item.percent || 0).toFixed(item.percent >= 10 || !item.percent ? 1 : 2)}%`);
+      const pctLabel = node('span', 'option-progress-pct', formatOptionPercent(item.percent, item.done, item.total));
       head.append(titleWrap, pctLabel);
 
       const bar = document.createElement('progress');
@@ -514,8 +560,12 @@ function progressItemForPreset(preset, groups) {
   return null;
 }
 
-function formatOptionPercent(value) {
-  const pct = Number(value || 0);
+function formatOptionPercent(value, done = null, total = null) {
+  let pct = Number(value || 0);
+  if (total !== null && total > 0 && done !== null) {
+    if (done >= total) return '100%';
+    if (pct >= 99.95) pct = 99.9;
+  }
   return `${pct.toFixed(pct >= 10 || pct === 0 ? 1 : 2)}%`;
 }
 
@@ -558,7 +608,11 @@ function renderScopePicker() {
       : selText.sub;
   }
   if (elements.scopeTriggerPct) {
-    elements.scopeTriggerPct.textContent = selRunning ? 'RUNNING' : selItem ? formatOptionPercent(selItem.percent) : '';
+    elements.scopeTriggerPct.textContent = selRunning
+      ? 'RUNNING'
+      : selItem
+        ? formatOptionPercent(selItem.percent, selItem.done, selItem.total)
+        : '';
     elements.scopeTriggerPct.classList.toggle('is-running', selRunning);
   }
   if (elements.scopeTriggerBar) {
@@ -611,14 +665,14 @@ function renderScopePicker() {
         const head = node('span', 'scope-option-progress-head');
         head.append(
           node('span', 'scope-option-detail', isRefresh ? `Archive ${item.detail}` : item.detail),
-          node('span', 'scope-option-pct', formatOptionPercent(item.percent))
+          node('span', 'scope-option-pct', formatOptionPercent(item.percent, item.done, item.total))
         );
         const bar = document.createElement('progress');
         const indeterminate = isRun && isPreparing;
         bar.className = `track-bar ${item.barClass}${indeterminate ? ' is-indeterminate' : ''}`;
         bar.max = 100;
         if (!indeterminate) bar.value = Math.max(0, Math.min(100, Number(item.percent || 0)));
-        bar.setAttribute('aria-label', `${text.title} progress ${formatOptionPercent(item.percent)}`);
+        bar.setAttribute('aria-label', `${text.title} progress ${formatOptionPercent(item.percent, item.done, item.total)}`);
         prog.append(head, bar);
       } else {
         prog.append(node('span', 'scope-option-detail', 'Progress loading…'));
@@ -757,8 +811,10 @@ function renderMiningHubCards() {
       title: 'IMDb Public Ratings',
       percent: imdb.percent || 0,
       barClass: 'track-bar-tv',
-      stat: `${formatNumber(imdb.stored || 0)} / ${formatNumber(imdb.total || 0)} matched`,
-      sub: 'Blends IMDb votes & upgrades ds_eligible',
+      stat: imdb.stored
+        ? `TSV synced · ${formatNumber(imdb.stored)} / ${formatNumber(imdb.total || 0)} rated`
+        : `0 / ${formatNumber(imdb.total || 0)} IMDb IDs`,
+      sub: 'Blends IMDb votes & upgrades ds_eligible (remaining titles have no IMDb votes)',
       btn: 'Sync IMDb TSV ↗'
     },
     {
@@ -776,8 +832,12 @@ function renderMiningHubCards() {
       tag: 'TMDB · ~10K TOTAL',
       title: 'Collection Details',
       percent: col.percent || 0,
+      done: col.checked !== undefined ? col.checked : col.enriched || 0,
+      total: col.total || 0,
       barClass: 'track-bar-movie',
-      stat: `${formatNumber(col.enriched || 0)} / ${formatNumber(col.total || 0)} collections`,
+      stat: col.notFound
+        ? `${formatNumber(col.enriched || 0)} / ${formatNumber(col.total || 0)} (${formatNumber(col.notFound)} 404)`
+        : `${formatNumber(col.enriched || 0)} / ${formatNumber(col.total || 0)} collections`,
       sub: 'Full franchise overviews & ordered parts',
       btn: 'Start / Resume ↗'
     },
@@ -786,9 +846,11 @@ function renderMiningHubCards() {
       tag: 'TMDB · RESUMABLE',
       title: 'TV Seasons & Episodes',
       percent: tv.percent || 0,
+      done: (tv.enrichedSeries || 0) + (tv.notFoundSeries || 0),
+      total: tv.totalSeries || 0,
       barClass: 'track-bar-tv',
       stat: `${formatNumber(tv.seasons || 0)} seasons · ${formatNumber(tv.episodes || 0)} episodes`,
-      sub: `${formatNumber(tv.enrichedSeries || 0)} / ${formatNumber(tv.totalSeries || 0)} series covered`,
+      sub: `${formatNumber(tv.enrichedSeries || 0)} / ${formatNumber(tv.totalSeries || 0)} series${tv.notFoundSeries ? ` (${formatNumber(tv.notFoundSeries)} 404)` : ''}`,
       btn: 'Start / Resume ↗'
     },
     {
@@ -837,7 +899,7 @@ function renderMiningHubCards() {
     const progRow = node('div', 'mining-progress-row');
     progRow.append(
       node('span', 'mining-stat', spec.stat),
-      node('strong', 'mining-pct', `${Number(spec.percent || 0).toFixed(spec.percent >= 10 || !spec.percent ? 1 : 2)}%`)
+      node('strong', 'mining-pct', formatOptionPercent(spec.percent, spec.done, spec.total))
     );
     const bar = document.createElement('progress');
     bar.className = `track-bar ${spec.barClass}${isRunningThis && (state.lastIngestionRun?.processed || 0) === 0 ? ' is-indeterminate' : ''}`;
@@ -982,12 +1044,6 @@ function renderIngestion(run, statuses, currentRecord, recentErrors) {
       ? `Attempted ${formatNumber(run.processed)} · stored ${formatNumber(run.stored)} · not found ${formatNumber(run.notFound)} this run`
       : statusParts.join(' · ');
 
-  elements.metadataStage.classList.toggle('stage-done', (statuses.fetched || 0) > 0);
-  elements.metadataStageNote.textContent =
-    status === 'running'
-      ? `Running at ${run.requestsPerSecond || 5} req/s`
-      : `${formatNumber(statuses.fetched)} records enriched`;
-
   elements.ingestionErrorList.replaceChildren();
   for (const error of recentErrors) {
     const item = node(
@@ -1038,7 +1094,7 @@ function updateOperationButtons() {
 }
 
 async function loadActiveSectionData(section, force = false) {
-  const sec = section || state.activeSection || 'overview';
+  const sec = section || state.activeView || 'overview';
   state.loadedSections = state.loadedSections || {};
   if (!force && state.loadedSections[sec]) {
     if (sec === 'recommender') await loadRecommenderView();
@@ -1078,7 +1134,7 @@ async function refreshDashboard(force = false) {
       refreshExport(true),
       loadUserProfile(false)
     ]);
-    await loadActiveSectionData(state.activeSection, force);
+    await loadActiveSectionData(state.activeView, force);
   } catch (error) {
     showNotice(error.message);
   } finally {
@@ -1159,6 +1215,31 @@ function openHealConfirmDialog() {
       : 'Runs in the background — you can continue browsing while it completes.';
   }
   elements.healConfirmDialog.showModal();
+}
+
+async function triggerCleanSpam() {
+  if (!elements.cleanSpamBtn) return;
+  elements.cleanSpamBtn.disabled = true;
+  elements.cleanSpamBtn.textContent = 'Cleaning spam…';
+  showNotice('');
+  try {
+    const res = await requestJson('/api/diagnostics/clean-spam', {
+      method: 'POST',
+      busyLabel: 'Cleaning spam & junk catalog records…'
+    });
+    const removed = Number(res.removed || 0);
+    showNotice(
+      removed > 0
+        ? `Removed ${formatNumber(removed)} spam/junk records and marked them rejected so they will not re-download.`
+        : 'No spam/junk titles found in catalog.'
+    );
+    await Promise.all([loadOverview(true, true), loadDiagnostics(true)]);
+  } catch (err) {
+    showNotice(err.message);
+  } finally {
+    elements.cleanSpamBtn.disabled = false;
+    elements.cleanSpamBtn.textContent = 'Clean spam / junk ✕';
+  }
 }
 
 async function triggerDatabaseHeal() {
@@ -1467,18 +1548,7 @@ async function refreshIngestion(silent = false) {
 async function refreshExport(silent = false) {
   const payload = await requestJson('/api/export', { silent });
   const refresh = payload.refresh;
-  state.lastExportRefresh = refresh;
-  state.exportRefreshRunning = refresh.status === 'running';
-  if (elements.ingestionStatus && !state.ingestionRunning) {
-    if (state.exportRefreshRunning) {
-      elements.ingestionStatus.textContent = 'SYNCING EXPORTS';
-      elements.ingestionStatus.className = 'status-badge running';
-    } else if (state.ingestionStatus) {
-      elements.ingestionStatus.textContent = state.ingestionStatus.toUpperCase();
-      elements.ingestionStatus.className = `status-badge ${state.ingestionStatus}`;
-    }
-  }
-  updateOperationButtons();
+  syncExportStatusIndicators(refresh);
   const runningText =
     refresh.currentLabel && (refresh.totalCount || 0) > 1
       ? `Syncing ${(refresh.completedCount || 0) + 1}/${refresh.totalCount}: ${refresh.currentLabel}…`

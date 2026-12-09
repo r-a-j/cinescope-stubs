@@ -937,8 +937,9 @@ def mine_tv_seasons(
                 store.mark_enrichment_progress("tv_seasons", "tv", key_str, "not_found")
                 return
             try:
-                ep_cnt = store.store_tv_season_details(tid, value)
-                store.mark_enrichment_progress("tv_seasons", "tv", key_str, "fetched")
+                with store._write_tx():
+                    ep_cnt = store.store_tv_season_details(tid, value, in_tx=True)
+                    store.mark_enrichment_progress("tv_seasons", "tv", key_str, "fetched", in_tx=True)
                 stored += 1
                 episodes_stored += ep_cnt
             except (sqlite3.Error, ValueError, TypeError) as err:
@@ -1087,7 +1088,12 @@ def reindex_local_raw_payloads(
                 FROM media_raw_payloads p
                 JOIN media_catalog m
                   ON m.media_type = p.media_type AND m.tmdb_id = p.tmdb_id
+                LEFT JOIN enrichment_progress_state eps
+                  ON eps.stage = 'local_reindex'
+                 AND eps.entity_type = p.media_type
+                 AND eps.entity_id = CAST(p.tmdb_id AS TEXT)
                 WHERE m.adult = 0
+                  AND eps.entity_id IS NULL
                 ORDER BY m.popularity DESC, m.tmdb_id ASC
                 {limit_sql}
                 """,
@@ -1154,6 +1160,17 @@ def reindex_local_raw_payloads(
                         store.connection.execute(
                             "UPDATE media_catalog SET weighted_rating = COALESCE(?, weighted_rating), ds_eligible = ? WHERE media_type = ? AND tmdb_id = ?",
                             (blended, ds_elig, mtype, tid),
+                        )
+                        store.connection.execute(
+                            """
+                            INSERT INTO enrichment_progress_state (
+                                stage, entity_type, entity_id, status, pages_fetched, total_pages, error, updated_at
+                            ) VALUES ('local_reindex', ?, ?, 'fetched', 1, 1, NULL, ?)
+                            ON CONFLICT(stage, entity_type, entity_id) DO UPDATE SET
+                                status = 'fetched',
+                                updated_at = excluded.updated_at
+                            """,
+                            (mtype, str(tid), datetime.now(timezone.utc).isoformat()),
                         )
                         stored += 1
                     except Exception:

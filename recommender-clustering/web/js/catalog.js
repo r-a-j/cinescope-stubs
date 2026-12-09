@@ -30,12 +30,6 @@ async function loadOverview(silent = false, force = false) {
   if (elements.metricClusters && catalog.activeClusters !== undefined) {
     setMetricText(elements.metricClusters, formatNumber(catalog.activeClusters));
   }
-  if (elements.clusterStage && catalog.activeClusters > 0) {
-    elements.clusterStage.classList.add('stage-done');
-    if (elements.clusterStageNote) {
-      elements.clusterStageNote.textContent = `${catalog.activeClusters} thematic clusters`;
-    }
-  }
   state.lastOverviewProgress = payload.progress;
   renderProgress(payload.progress);
   if (typeof renderExtractionProgressMatrix === 'function') {
