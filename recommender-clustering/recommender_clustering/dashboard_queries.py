@@ -8,6 +8,7 @@ import logging
 from pathlib import Path
 import re
 import sqlite3
+import time
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -523,8 +524,6 @@ class DashboardReadHandlersMixin:
             return
         finally:
             connection.close()
-        if snapshot.get("projectionDirty"):
-            self.server._schedule_auto_cluster_refresh()
         self._send_json(200, snapshot)
 
     def _serve_cluster_status(self) -> None:
@@ -544,8 +543,6 @@ class DashboardReadHandlersMixin:
         finally:
             connection.close()
         dirty = bool(dirty_row and dirty_row[0] == "1")
-        if dirty:
-            self.server._schedule_auto_cluster_refresh()
         self._send_json(
             200,
             {
@@ -696,7 +693,14 @@ class DashboardReadHandlersMixin:
             connection.close()
         self._send_json(200, payload)
 
-    def _serve_mining_overview(self) -> None:
+    def _serve_mining_overview(self, query: dict[str, list[str]] | None = None) -> None:
+        force = bool(query and query.get("force", ["0"])[0] in {"1", "true"})
+        now = time.monotonic()
+        with self.server._cache_lock:
+            cached = self.server._mining_overview_cache
+            if not force and cached is not None and (now - self.server._mining_overview_ts) < 60.0:
+                self._send_json(200, cached)
+                return
         store = CatalogStore(self.server.database_path, write_lock=self.server.db_write_lock)
         try:
             overview = store.get_mining_overview()
@@ -705,6 +709,9 @@ class DashboardReadHandlersMixin:
             return
         finally:
             store.close()
+        with self.server._cache_lock:
+            self.server._mining_overview_cache = overview
+            self.server._mining_overview_ts = time.monotonic()
         self._send_json(200, overview)
 
     def _serve_overview(self, query: dict[str, list[str]] | None = None) -> None:
@@ -936,6 +943,12 @@ class DashboardReadHandlersMixin:
 
     def _serve_genres(self, query: dict[str, list[str]]) -> None:
         media_type = query.get("mediaType", ["all"])[0].strip().lower()
+        cache_key = media_type if media_type in {"movie", "tv"} else "all"
+        with self.server._cache_lock:
+            cached = self.server._genres_cache.get(cache_key)
+        if cached is not None:
+            self._send_json(200, {"results": cached})
+            return
         connection = self._connect()
         if connection is None:
             return
@@ -972,9 +985,17 @@ class DashboardReadHandlersMixin:
             return
         finally:
             connection.close()
-        self._send_json(200, {"results": [_serialize_row(row) for row in rows]})
+        serialized = [_serialize_row(row) for row in rows]
+        with self.server._cache_lock:
+            self.server._genres_cache[cache_key] = serialized
+        self._send_json(200, {"results": serialized})
 
     def _serve_tables(self) -> None:
+        now = time.monotonic()
+        with self.server._cache_lock:
+            if self.server._tables_cache is not None and (now - self.server._tables_cache_ts) < 60.0:
+                self._send_json(200, {"results": self.server._tables_cache})
+                return
         connection = self._connect()
         if connection is None:
             return
@@ -1003,6 +1024,9 @@ class DashboardReadHandlersMixin:
             return
         finally:
             connection.close()
+        with self.server._cache_lock:
+            self.server._tables_cache = results
+            self.server._tables_cache_ts = time.monotonic()
         self._send_json(200, {"results": results})
 
     def _serve_export(self) -> None:

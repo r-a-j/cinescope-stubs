@@ -574,7 +574,10 @@
                   </div>
                 </div>
                 <div id="ingestion-errors" class="ingestion-errors" aria-live="polite" hidden>
-                  <strong>Recent extraction errors</strong>
+                  <div class="ingestion-errors-head">
+                    <strong id="ingestion-errors-title">Recent extraction errors</strong>
+                    <button id="dismiss-errors-btn" class="secondary-button mini-btn" type="button">Dismiss</button>
+                  </div>
                   <ul id="ingestion-error-list"></ul>
                 </div>
               </div>
@@ -598,11 +601,17 @@
                     <button id="sync-all-exports-btn" class="secondary-button mini-btn" type="button">Sync all 7 daily exports <span>↻</span></button>
                   </div>
                   <div id="exports-sync-progress" class="exports-sync-progress" role="status" aria-live="polite" hidden>
+                    <div class="exports-sync-steps" aria-hidden="true">
+                      <span id="exports-stage-preflight" class="exports-stage-pill is-active">1. Download &amp; Validate</span>
+                      <span class="exports-stage-arrow">→</span>
+                      <span id="exports-stage-import" class="exports-stage-pill">2. Atomic SQLite Import</span>
+                    </div>
                     <div class="exports-sync-head">
                       <span id="exports-sync-phase-label">Preparing export sync…</span>
                       <strong id="exports-sync-percent">0%</strong>
                     </div>
                     <progress id="exports-sync-bar" class="track-bar track-bar-tv" max="100" value="0" aria-label="TMDB daily exports sync progress"></progress>
+                    <div id="exports-sync-detail" class="exports-sync-detail"></div>
                   </div>
                   <div id="exports-hub-grid" class="exports-hub-grid"></div>
                 </div>

@@ -111,11 +111,17 @@ class DashboardServer(DashboardJobsMixin, ThreadingHTTPServer):
         self._comparison_cache_key: str | None = None
         self._status_counts_cache: dict[str, int] | None = None
         self._status_counts_ts: float = 0.0
+        self._mining_overview_cache: dict[str, Any] | None = None
+        self._mining_overview_ts: float = 0.0
+        self._genres_cache: dict[str, Any] = {}
+        self._tables_cache: list[dict[str, Any]] | None = None
+        self._tables_cache_ts: float = 0.0
 
-        # Always ensure database, schema, and crash-recovery reconciliation run cleanly on startup.
+        # Fast startup recovery: only reset stranded 'fetching' rows; full reconciliation is manual via Verify & heal DB.
         store = CatalogStore(self.database_path, write_lock=self.db_write_lock)
         try:
-            store.reconcile_catalog_integrity(reset_fetching=True)
+            store.reset_interrupted_fetches("movie")
+            store.reset_interrupted_fetches("tv")
         finally:
             store.close()
         self.run_logger = RunLogger(self.database_path, db_write_lock=self.db_write_lock)
@@ -189,7 +195,6 @@ class DashboardServer(DashboardJobsMixin, ThreadingHTTPServer):
             "runId": None,
         }
         super().__init__(server_address, DashboardHandler)
-        self._schedule_auto_cluster_refresh()
 
     def invalidate_caches(self, *, include_comparison: bool = False) -> None:
         with self._cache_lock:
@@ -197,6 +202,11 @@ class DashboardServer(DashboardJobsMixin, ThreadingHTTPServer):
             self._overview_cache_ts = 0.0
             self._status_counts_cache = None
             self._status_counts_ts = 0.0
+            self._mining_overview_cache = None
+            self._mining_overview_ts = 0.0
+            self._genres_cache.clear()
+            self._tables_cache = None
+            self._tables_cache_ts = 0.0
             if include_comparison:
                 self._comparison_cache = None
                 self._comparison_cache_key = None
@@ -272,6 +282,19 @@ class DashboardServer(DashboardJobsMixin, ThreadingHTTPServer):
         fingerprint = (str(export_path.resolve()), file_stat.st_size, file_stat.st_mtime_ns)
         if self.inventory_fingerprint == fingerprint:
             return
+        # If SQLite already has movie_id_inventory populated, do not automatically re-stream
+        # 1.28M rows on a passive GET /api/overview; user triggers export refresh manually.
+        if self.database_path.is_file():
+            conn = _readonly_connection(self.database_path)
+            try:
+                has_rows = conn.execute("SELECT 1 FROM movie_id_inventory LIMIT 1").fetchone()
+            except sqlite3.Error:
+                has_rows = None
+            finally:
+                conn.close()
+            if has_rows is not None:
+                self.inventory_fingerprint = fingerprint
+                return
         with self.db_write_lock:
             store = CatalogStore(self.database_path)
             try:
@@ -583,7 +606,7 @@ class DashboardHandler(DashboardReadHandlersMixin, BaseHTTPRequestHandler):
         elif request.path == "/api/exports":
             self._serve_exports_hub()
         elif request.path == "/api/mining/overview":
-            self._serve_mining_overview()
+            self._serve_mining_overview(query)
         elif request.path == "/api/runs":
             self._serve_runs(query)
         elif request.path.startswith("/api/runs/"):

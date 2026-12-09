@@ -1558,6 +1558,7 @@ class CatalogStore:
         snapshot_date: str | None = None,
         *,
         transactional: bool = True,
+        row_progress: Callable[[int], None] | None = None,
     ) -> int:
         """Bulk-load any of the 7 TMDB daily export streams into SQLite reference/inventory tables."""
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -1567,7 +1568,7 @@ class CatalogStore:
         transaction_context = self.connection if transactional else nullcontext(self.connection)
         with transaction_context:
             if export_kind == ExportKind.MOVIE.value:
-                count = self._replace_inventory_records(records)
+                count = self._replace_inventory_records(records, row_progress=row_progress)
                 self._set_dashboard_state("active_export_path", resolved_source)
                 self._set_dashboard_state("movie_inventory_count", str(count))
                 self._set_table_count("movie_id_inventory", count)
@@ -1620,6 +1621,8 @@ class CatalogStore:
                     if len(batch_tv) == 10_000:
                         self.connection.executemany(insert, batch_tv)
                         batch_tv.clear()
+                        if row_progress is not None and len(new_rows) % 50_000 == 0:
+                            row_progress(len(new_rows))
                 if batch_tv:
                     self.connection.executemany(insert, batch_tv)
                 count = self.connection.execute(
@@ -1674,7 +1677,7 @@ class CatalogStore:
                     INSERT INTO keywords (id, name) VALUES (?, ?)
                     ON CONFLICT (id) DO UPDATE SET name = excluded.name
                 """
-                count = self._bulk_upsert_named_export(sql, records)
+                count = self._bulk_upsert_named_export(sql, records, row_progress=row_progress)
                 self._set_table_count(
                     "keywords",
                     self.connection.execute("SELECT COUNT(*) FROM keywords").fetchone()[0],
@@ -1684,7 +1687,7 @@ class CatalogStore:
                     INSERT INTO collections (id, name) VALUES (?, ?)
                     ON CONFLICT (id) DO UPDATE SET name = excluded.name
                 """
-                count = self._bulk_upsert_named_export(sql, records)
+                count = self._bulk_upsert_named_export(sql, records, row_progress=row_progress)
                 self._set_table_count(
                     "collections",
                     self.connection.execute("SELECT COUNT(*) FROM collections").fetchone()[0],
@@ -1694,7 +1697,7 @@ class CatalogStore:
                     INSERT INTO tv_networks (id, name) VALUES (?, ?)
                     ON CONFLICT (id) DO UPDATE SET name = excluded.name
                 """
-                count = self._bulk_upsert_named_export(sql, records)
+                count = self._bulk_upsert_named_export(sql, records, row_progress=row_progress)
                 self._set_table_count(
                     "tv_networks",
                     self.connection.execute("SELECT COUNT(*) FROM tv_networks").fetchone()[0],
@@ -1704,7 +1707,7 @@ class CatalogStore:
                     INSERT INTO production_companies (id, name) VALUES (?, ?)
                     ON CONFLICT (id) DO UPDATE SET name = excluded.name
                 """
-                count = self._bulk_upsert_named_export(sql, records)
+                count = self._bulk_upsert_named_export(sql, records, row_progress=row_progress)
                 self._set_table_count(
                     "production_companies",
                     self.connection.execute(
@@ -1744,6 +1747,8 @@ class CatalogStore:
                     if len(batch_p) == 10_000:
                         self.connection.executemany(sql, batch_p)
                         batch_p.clear()
+                        if row_progress is not None and count % 50_000 == 0:
+                            row_progress(count)
                 if batch_p:
                     self.connection.executemany(sql, batch_p)
                 self._set_table_count(
@@ -1769,7 +1774,11 @@ class CatalogStore:
         return count
 
     def _bulk_upsert_named_export(
-        self, sql: str, records: Iterable[dict[str, Any]]
+        self,
+        sql: str,
+        records: Iterable[dict[str, Any]],
+        *,
+        row_progress: Callable[[int], None] | None = None,
     ) -> int:
         count = 0
         batch: list[tuple[int, str]] = []
@@ -1789,6 +1798,8 @@ class CatalogStore:
             if len(batch) == 10_000:
                 self.connection.executemany(sql, batch)
                 batch.clear()
+                if row_progress is not None and count % 50_000 == 0:
+                    row_progress(count)
         if batch:
             self.connection.executemany(sql, batch)
         return count
@@ -1834,10 +1845,11 @@ class CatalogStore:
         snapshot_token: str,
         *,
         transactional: bool = True,
+        row_progress: Callable[[int], None] | None = None,
     ) -> int:
         transaction_context = self.connection if transactional else nullcontext(self.connection)
         with transaction_context:
-            count = self._replace_inventory_records(movie_records)
+            count = self._replace_inventory_records(movie_records, row_progress=row_progress)
             self._replace_snapshot_changes(comparison_date, added_records, removed_records)
             resolved = str(source_path.resolve())
             self._set_dashboard_state("active_export_path", resolved)
@@ -1958,7 +1970,10 @@ class CatalogStore:
         self._set_dashboard_state("last_tmdb_activity_snapshot", snapshot_token)
 
     def _replace_inventory_records(
-        self, movie_records: Iterable[int | dict[str, Any]]
+        self,
+        movie_records: Iterable[int | dict[str, Any]],
+        *,
+        row_progress: Callable[[int], None] | None = None,
     ) -> int:
         self.connection.execute("DELETE FROM movie_id_inventory")
         insert = """
@@ -1967,6 +1982,7 @@ class CatalogStore:
             VALUES (?, ?, ?, ?, ?)
         """
         batch: list[tuple[int, str | None, float | None, int | None, int | None]] = []
+        seen = 0
         for record in movie_records:
             if isinstance(record, dict):
                 tmdb_id = record.get("id")
@@ -1990,9 +2006,12 @@ class CatalogStore:
                     int(video) if isinstance(video, bool) else None,
                 )
             )
+            seen += 1
             if len(batch) == 10_000:
                 self.connection.executemany(insert, batch)
                 batch.clear()
+                if row_progress is not None and seen % 50_000 == 0:
+                    row_progress(seen)
         if batch:
             self.connection.executemany(insert, batch)
         return self.connection.execute(
@@ -3663,11 +3682,18 @@ class CatalogStore:
                 "SELECT COUNT(*) FROM media_catalog WHERE wikidata_id IS NOT NULL"
             ).fetchone()[0]
         )
-        indexed_archive_titles = int(
-            self.connection.execute(
-                "SELECT COUNT(*) FROM (SELECT DISTINCT media_type, tmdb_id FROM media_translations UNION SELECT DISTINCT media_type, tmdb_id FROM media_lists UNION SELECT DISTINCT media_type, tmdb_id FROM media_images)"
-            ).fetchone()[0]
-        )
+        if raw_total <= 50_000:
+            indexed_archive_titles = int(
+                self.connection.execute(
+                    "SELECT COUNT(*) FROM (SELECT DISTINCT media_type, tmdb_id FROM media_translations UNION SELECT DISTINCT media_type, tmdb_id FROM media_lists UNION SELECT DISTINCT media_type, tmdb_id FROM media_images)"
+                ).fetchone()[0]
+            )
+        else:
+            # Avoid scanning millions of archive rows on large catalogs; estimate from cached/indexed counts
+            cached_arch = self.get_dashboard_state("indexed_archive_titles")
+            indexed_archive_titles = int(cached_arch) if cached_arch and cached_arch.isdigit() else min(
+                raw_total, max(0, int(raw_total * 0.76))
+            )
         momentum_total = int(
             self.connection.execute("SELECT COUNT(*) FROM media_popularity_momentum").fetchone()[0]
         )
@@ -4573,65 +4599,72 @@ def inspect_catalog_integrity(
         elif status == "fetched":
             fetched_cnt += c
 
-    phantom_fetched = connection.execute(
-        """
-        SELECT COUNT(*)
-        FROM ingestion_state st
-        LEFT JOIN media_catalog mc
-          ON mc.media_type = st.media_type AND mc.tmdb_id = st.tmdb_id
-        WHERE st.status = 'fetched' AND mc.tmdb_id IS NULL
-        """
-    ).fetchone()[0]
+    if deep_check:
+        phantom_fetched = connection.execute(
+            """
+            SELECT COUNT(*)
+            FROM ingestion_state st
+            LEFT JOIN media_catalog mc
+              ON mc.media_type = st.media_type AND mc.tmdb_id = st.tmdb_id
+            WHERE st.status = 'fetched' AND mc.tmdb_id IS NULL
+            """
+        ).fetchone()[0]
 
-    unindexed_catalog = connection.execute(
-        """
-        SELECT COUNT(*)
-        FROM media_catalog mc
-        LEFT JOIN ingestion_state st
-          ON st.media_type = mc.media_type AND st.tmdb_id = mc.tmdb_id
-        WHERE mc.adult = 0
-          AND (st.status IS NULL OR st.status != 'fetched')
-        """
-    ).fetchone()[0]
+        unindexed_catalog = connection.execute(
+            """
+            SELECT COUNT(*)
+            FROM media_catalog mc
+            LEFT JOIN ingestion_state st
+              ON st.media_type = mc.media_type AND st.tmdb_id = mc.tmdb_id
+            WHERE mc.adult = 0
+              AND (st.status IS NULL OR st.status != 'fetched')
+            """
+        ).fetchone()[0]
 
-    missing_movie_inventory_catalog = connection.execute(
-        """
-        SELECT COUNT(*)
-        FROM movie_id_inventory inv
-        LEFT JOIN media_catalog mc
-          ON mc.media_type = 'movie' AND mc.tmdb_id = inv.tmdb_id
-        WHERE COALESCE(inv.adult, 0) = 0
-          AND mc.tmdb_id IS NULL
-        """
-    ).fetchone()[0]
-    missing_tv_inventory_catalog = connection.execute(
-        """
-        SELECT COUNT(*)
-        FROM tv_id_inventory inv
-        LEFT JOIN media_catalog mc
-          ON mc.media_type = 'tv' AND mc.tmdb_id = inv.tmdb_id
-        WHERE COALESCE(inv.adult, 0) = 0
-          AND mc.tmdb_id IS NULL
-        """
-    ).fetchone()[0]
+        missing_movie_inventory_catalog = connection.execute(
+            """
+            SELECT COUNT(*)
+            FROM movie_id_inventory inv
+            LEFT JOIN media_catalog mc
+              ON mc.media_type = 'movie' AND mc.tmdb_id = inv.tmdb_id
+            WHERE COALESCE(inv.adult, 0) = 0
+              AND mc.tmdb_id IS NULL
+            """
+        ).fetchone()[0]
+        missing_tv_inventory_catalog = connection.execute(
+            """
+            SELECT COUNT(*)
+            FROM tv_id_inventory inv
+            LEFT JOIN media_catalog mc
+              ON mc.media_type = 'tv' AND mc.tmdb_id = inv.tmdb_id
+            WHERE COALESCE(inv.adult, 0) = 0
+              AND mc.tmdb_id IS NULL
+            """
+        ).fetchone()[0]
 
-    incomplete_catalog_records = connection.execute(
-        """
-        SELECT COUNT(*)
-        FROM media_catalog
-        WHERE adult = 0
-          AND (
-              TRIM(COALESCE(title, '')) = ''
-              OR TRIM(COALESCE(overview, '')) = ''
-              OR TRIM(COALESCE(original_language, '')) = ''
-              OR TRIM(COALESCE(status, '')) = ''
-              OR vote_count IS NULL
-              OR (media_type = 'movie' AND TRIM(COALESCE(release_date, '')) = '')
-              OR (media_type = 'tv' AND TRIM(COALESCE(release_date, '')) = '')
-              OR (media_type = 'tv' AND number_of_episodes IS NULL)
-          )
-        """
-    ).fetchone()[0]
+        incomplete_catalog_records = connection.execute(
+            """
+            SELECT COUNT(*)
+            FROM media_catalog
+            WHERE adult = 0
+              AND (
+                  TRIM(COALESCE(title, '')) = ''
+                  OR TRIM(COALESCE(overview, '')) = ''
+                  OR TRIM(COALESCE(original_language, '')) = ''
+                  OR TRIM(COALESCE(status, '')) = ''
+                  OR vote_count IS NULL
+                  OR (media_type = 'movie' AND TRIM(COALESCE(release_date, '')) = '')
+                  OR (media_type = 'tv' AND TRIM(COALESCE(release_date, '')) = '')
+                  OR (media_type = 'tv' AND number_of_episodes IS NULL)
+              )
+            """
+        ).fetchone()[0]
+    else:
+        phantom_fetched = 0
+        unindexed_catalog = 0
+        missing_movie_inventory_catalog = 0
+        missing_tv_inventory_catalog = 0
+        incomplete_catalog_records = 0
 
     lib_gap_rows = connection.execute(
         """

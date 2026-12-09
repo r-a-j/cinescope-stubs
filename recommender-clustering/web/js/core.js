@@ -170,6 +170,8 @@ const elements = {
   ingestionSummary: document.querySelector('#ingestion-summary'),
   ingestionDetail: document.querySelector('#ingestion-detail'),
   ingestionErrors: document.querySelector('#ingestion-errors'),
+  ingestionErrorsTitle: document.querySelector('#ingestion-errors-title'),
+  dismissErrorsBtn: document.querySelector('#dismiss-errors-btn'),
   ingestionErrorList: document.querySelector('#ingestion-error-list'),
   batchPreset: document.querySelector('#batch-preset'),
   scopePicker: document.querySelector('#scope-picker'),
@@ -192,9 +194,12 @@ const elements = {
   activeJobCounts: document.querySelector('#active-job-counts'),
   activeJobRate: document.querySelector('#active-job-rate'),
   exportsSyncProgress: document.querySelector('#exports-sync-progress'),
+  exportsStagePreflight: document.querySelector('#exports-stage-preflight'),
+  exportsStageImport: document.querySelector('#exports-stage-import'),
   exportsSyncPhaseLabel: document.querySelector('#exports-sync-phase-label'),
   exportsSyncPercent: document.querySelector('#exports-sync-percent'),
   exportsSyncBar: document.querySelector('#exports-sync-bar'),
+  exportsSyncDetail: document.querySelector('#exports-sync-detail'),
   syncAllExportsBtn: document.querySelector('#sync-all-exports-btn'),
   progressBar: document.querySelector('#catalog-progress-bar'),
   ingestionActivity: document.querySelector('#ingestion-activity'),
@@ -554,6 +559,11 @@ function setPipelineTab(tabName) {
   for (const pane of document.querySelectorAll('[data-pipeline-pane]')) {
     pane.hidden = pane.dataset.pipelinePane !== target;
   }
+  if (target === 'integrity' && typeof loadDiagnostics === 'function') {
+    loadDiagnostics(true).catch(() => {});
+  } else if (target === 'exports' && typeof loadExportsHub === 'function') {
+    loadExportsHub().catch(() => {});
+  }
 }
 
 function setActiveView(sectionId, options = {}) {
@@ -584,8 +594,8 @@ function setActiveView(sectionId, options = {}) {
   if (valid === 'clusters' && typeof drawGalaxyCanvas === 'function') {
     window.requestAnimationFrame(() => drawGalaxyCanvas());
   }
-  if (valid === 'pipeline' && typeof loadMiningHub === 'function') {
-    loadMiningHub(true).catch(() => {});
+  if (typeof loadActiveSectionData === 'function') {
+    loadActiveSectionData(valid, false).catch(() => {});
   }
   window.scrollTo({ top: 0, behavior: 'auto' });
 }

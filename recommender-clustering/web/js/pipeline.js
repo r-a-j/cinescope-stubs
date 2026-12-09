@@ -12,6 +12,9 @@ async function loadExportsHub() {
     const currentLabel = payload.refresh?.currentLabel;
     const completedCount = payload.refresh?.completedCount || 0;
     const totalCount = payload.refresh?.totalCount || 7;
+    const itemProgress = Math.max(0, Math.min(1, Number(payload.refresh?.itemProgress || 0)));
+    const itemDetail = payload.refresh?.itemDetail || '';
+    state.lastExportRefresh = payload.refresh || null;
     if (elements.syncAllExportsBtn) {
       elements.syncAllExportsBtn.disabled = isRunning || state.ingestionRunning;
       const stepNum = Math.min(totalCount, completedCount + 1);
@@ -29,9 +32,17 @@ async function loadExportsHub() {
         let pct = 0;
         if (activeKind === 'all_entities') {
           const base = phase === 'importing' ? 50 : 0;
-          pct = Math.min(99, Math.round(base + (completedCount / totalCount) * 50));
+          pct = Math.min(99, Math.round(base + ((completedCount + itemProgress) / totalCount) * 50));
         } else {
-          pct = phase === 'importing' ? 55 : 20;
+          pct = phase === 'importing' ? Math.min(98, Math.round(30 + itemProgress * 68)) : 20;
+        }
+        if (elements.exportsStagePreflight) {
+          elements.exportsStagePreflight.classList.toggle('is-active', phase === 'preflight');
+          elements.exportsStagePreflight.classList.toggle('is-done', phase === 'importing');
+        }
+        if (elements.exportsStageImport) {
+          elements.exportsStageImport.classList.toggle('is-active', phase === 'importing');
+          elements.exportsStageImport.classList.remove('is-done');
         }
         if (elements.exportsSyncBar) elements.exportsSyncBar.value = pct;
         if (elements.exportsSyncPercent) elements.exportsSyncPercent.textContent = `${pct}%`;
@@ -45,6 +56,13 @@ async function loadExportsHub() {
           elements.exportsSyncPhaseLabel.textContent = currentLabel
             ? `${verb} (${stepNum}/${totalCount}): ${currentLabel}…`
             : `${verb}…`;
+        }
+        if (elements.exportsSyncDetail) {
+          elements.exportsSyncDetail.textContent =
+            itemDetail ||
+            (phase === 'preflight'
+              ? 'Verifying latest TMDB .json.gz archive before touching SQLite…'
+              : 'Streaming verified records into SQLite…');
         }
       }
     }
@@ -78,6 +96,22 @@ async function loadExportsHub() {
       if (exp.localFile) {
         meta.title = exp.localFile;
       }
+      card.append(top, meta);
+      if (thisRunning) {
+        const subWrap = node('div', 'export-card-progress');
+        const subBar = document.createElement('progress');
+        subBar.className = `track-bar track-bar-tv${itemProgress <= 0.05 ? ' is-indeterminate' : ''}`;
+        subBar.max = 100;
+        if (itemProgress > 0.05) subBar.value = Math.round(itemProgress * 100);
+        subBar.setAttribute('aria-label', `${exp.label} sync progress`);
+        const subNote = node(
+          'small',
+          'export-card-progress-note',
+          itemDetail || (phase === 'preflight' ? 'Downloading & validating…' : 'Importing…')
+        );
+        subWrap.append(subBar, subNote);
+        card.append(subWrap);
+      }
       const btn = node(
         'button',
         'export-sync-link',
@@ -98,7 +132,7 @@ async function loadExportsHub() {
       btn.type = 'button';
       btn.disabled = isRunning || state.ingestionRunning;
       btn.addEventListener('click', () => triggerExportKindSync(exp.exportKind, btn));
-      card.append(top, meta, btn);
+      card.append(btn);
       elements.exportsHubGrid.append(card);
     }
   } catch {
@@ -839,10 +873,11 @@ function renderMiningHubCards() {
   }
 }
 
-async function loadMiningHub(silent = true) {
+async function loadMiningHub(silent = true, force = false) {
   if (!state.phase2ApiAvailable) return;
   try {
-    state.lastMiningOverview = await requestJson('/api/mining/overview', { silent });
+    const url = force ? '/api/mining/overview?force=1' : '/api/mining/overview';
+    state.lastMiningOverview = await requestJson(url, { silent });
     renderMiningHubCards();
     renderExtractionProgressMatrix();
     if (state.lastIngestionRun) {
@@ -856,16 +891,25 @@ async function loadMiningHub(silent = true) {
 function renderIngestion(run, statuses, currentRecord, recentErrors) {
   state.lastIngestionRun = run;
   const status = run.status || 'idle';
-  elements.ingestionStatus.textContent = status.toUpperCase();
-  elements.ingestionStatus.className = `status-badge ${status}`;
   state.ingestionStatus = status;
   state.ingestionRunning = status === 'running' || status === 'stopping';
+  if (state.exportRefreshRunning && !state.ingestionRunning) {
+    elements.ingestionStatus.textContent = 'SYNCING EXPORTS';
+    elements.ingestionStatus.className = 'status-badge running';
+  } else {
+    elements.ingestionStatus.textContent = status.toUpperCase();
+    elements.ingestionStatus.className = `status-badge ${status}`;
+  }
   updateOperationButtons();
   updateActiveProgressTracks(run);
   renderActiveJobProgress(run);
   renderExtractionProgressMatrix();
   renderMiningHubCards();
-  elements.ingestionActivity.hidden = !state.ingestionRunning;
+  const showGlobalBar = state.ingestionRunning || state.exportRefreshRunning;
+  elements.ingestionActivity.hidden = !showGlobalBar;
+  if (elements.bannerStopBtn) {
+    elements.bannerStopBtn.hidden = !state.ingestionRunning;
+  }
   if (state.ingestionRunning) {
     const processed = Number(run.processed || 0);
     const currentId = run.currentId || (processed > 0 && currentRecord && currentRecord.tmdb_id);
@@ -884,6 +928,12 @@ function renderIngestion(run, statuses, currentRecord, recentErrors) {
             : 'Processing next batch…';
     elements.ingestionActivityDetail.textContent =
       `${formattedTitle} · ${formatNumber(run.stored)} stored this run`;
+  } else if (state.exportRefreshRunning && state.lastExportRefresh) {
+    const r = state.lastExportRefresh;
+    const stepNum = Math.min(r.totalCount || 7, (r.completedCount || 0) + 1);
+    const stageText = r.phase === 'preflight' ? 'Downloading & validating' : 'Importing into SQLite';
+    elements.ingestionActivityLabel.textContent = 'DAILY EXPORTS SYNC IN PROGRESS';
+    elements.ingestionActivityDetail.textContent = `${stageText} (${stepNum}/${r.totalCount || 1}): ${r.currentLabel || r.exportKind || ''}${r.itemDetail ? ` · ${r.itemDetail}` : ''}`;
   }
   const scopeTag =
     run.targetMediaType === 'all'
@@ -947,7 +997,18 @@ function renderIngestion(run, statuses, currentRecord, recentErrors) {
     );
     elements.ingestionErrorList.append(item);
   }
-  elements.ingestionErrors.hidden = recentErrors.length === 0;
+  const latestErrKey = recentErrors[0] ? `${recentErrors[0].occurred_at}:${recentErrors.length}` : '';
+  if (state.lastSeenErrorKey !== latestErrKey) {
+    state.lastSeenErrorKey = latestErrKey;
+    if (latestErrKey && state.dismissedErrorKey && state.dismissedErrorKey !== latestErrKey) {
+      state.dismissedErrorKey = '';
+    }
+  }
+  if (elements.ingestionErrorsTitle) {
+    elements.ingestionErrorsTitle.textContent = `Recent extraction errors (${recentErrors.length})`;
+  }
+  elements.ingestionErrors.hidden =
+    recentErrors.length === 0 || state.dismissedErrorKey === latestErrKey;
 }
 
 function updateOperationButtons() {
@@ -976,29 +1037,48 @@ function updateOperationButtons() {
   }
 }
 
+async function loadActiveSectionData(section, force = false) {
+  const sec = section || state.activeSection || 'overview';
+  state.loadedSections = state.loadedSections || {};
+  if (!force && state.loadedSections[sec]) {
+    if (sec === 'recommender') await loadRecommenderView();
+    return;
+  }
+  if (sec === 'catalog') {
+    await Promise.all([loadGenres(), loadMovies()]);
+  } else if (sec === 'clusters') {
+    if (force || !state.clusterSnapshot) {
+      await loadClusters(true);
+    }
+  } else if (sec === 'recommender') {
+    await loadRecommenderView();
+  } else if (sec === 'pipeline') {
+    await Promise.all([
+      loadExportsHub(),
+      loadMiningHub(true, force)
+    ]);
+    if (force) {
+      await loadDiagnostics(true);
+    }
+  } else if (sec === 'run-logs') {
+    await loadRunLogs(true);
+  } else if (sec === 'tables') {
+    await loadTables();
+  }
+  state.loadedSections[sec] = true;
+}
+
 async function refreshDashboard(force = false) {
   if (elements.refreshButton) elements.refreshButton.classList.add('spinning');
   try {
-    // Stage 1: Paint fast SQLite catalog & overview panels immediately
+    // Only load lightweight status + overview + the currently visible section on startup
     await Promise.all([
       loadOverview(false, force),
-      loadTables(),
-      loadGenres(),
-      loadMovies(),
       refreshIngestion(true),
-      refreshExport(true)
+      refreshExport(true),
+      loadUserProfile(false)
     ]);
-
-    // Stage 2: Load user profile first so hasActiveBackup is known and SVD builds at most once
-    await loadUserProfile(false);
-    await Promise.all([
-      loadRecommenderView(),
-      loadClusters(true),
-      loadExportsHub(),
-      loadMiningHub(true),
-      loadDiagnostics(true),
-      loadRunLogs(true)
-    ]);
+    await loadActiveSectionData(state.activeSection, force);
   } catch (error) {
     showNotice(error.message);
   } finally {
@@ -1387,7 +1467,17 @@ async function refreshIngestion(silent = false) {
 async function refreshExport(silent = false) {
   const payload = await requestJson('/api/export', { silent });
   const refresh = payload.refresh;
+  state.lastExportRefresh = refresh;
   state.exportRefreshRunning = refresh.status === 'running';
+  if (elements.ingestionStatus && !state.ingestionRunning) {
+    if (state.exportRefreshRunning) {
+      elements.ingestionStatus.textContent = 'SYNCING EXPORTS';
+      elements.ingestionStatus.className = 'status-badge running';
+    } else if (state.ingestionStatus) {
+      elements.ingestionStatus.textContent = state.ingestionStatus.toUpperCase();
+      elements.ingestionStatus.className = `status-badge ${state.ingestionStatus}`;
+    }
+  }
   updateOperationButtons();
   const runningText =
     refresh.currentLabel && (refresh.totalCount || 0) > 1

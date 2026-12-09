@@ -233,7 +233,9 @@ h1 em { color: var(--brand-primary-soft); font-weight: 400; }
   letter-spacing: .08em;
 }
 .track-live-pill[hidden] { display: none; }
-.track-bar { display: block; width: 100%; height: 7px; margin: 0; border: 0; border-radius: 8px; background: #2c2c2c; }
+html, body { overflow-x: hidden; }
+.main-content, .panel { min-width: 0; }
+.track-bar { display: block; width: 100%; min-width: 0; max-width: 100%; height: 7px; margin: 0; border: 0; border-radius: 8px; background: #2c2c2c; box-sizing: border-box; }
 .track-bar::-webkit-progress-bar { border-radius: 8px; background: #2c2c2c; }
 .track-bar-combined { height: 9px; accent-color: var(--brand-primary); }
 .track-bar-combined::-webkit-progress-value { border-radius: 8px; background: linear-gradient(90deg, var(--brand-primary), var(--brand-secondary)); }
@@ -1534,7 +1536,58 @@ select {
 .export-refresh-card .secondary-button { font-size: 11px; }
 
 /* Catalog Explorer Table */
-.table-wrap { -webkit-overflow-scrolling: touch; }
+.exports-sync-steps {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 2px;
+}
+.exports-stage-pill {
+  padding: 2px 7px;
+  border: 1px solid #3c3424;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, .03);
+  color: #8f8a7d;
+  font: 600 9.5px var(--mono);
+}
+.exports-stage-pill.is-active {
+  border-color: rgba(245, 197, 24, .65);
+  background: rgba(245, 197, 24, .14);
+  color: var(--amber);
+}
+.exports-stage-pill.is-done {
+  border-color: rgba(74, 222, 128, .45);
+  background: rgba(74, 222, 128, .1);
+  color: var(--green);
+}
+.exports-stage-arrow { color: #71717a; font-size: 11px; }
+.exports-sync-detail {
+  font: 10px var(--mono);
+  color: #d4cbb8;
+}
+.export-card-progress {
+  display: grid;
+  gap: 4px;
+  margin-top: 2px;
+}
+.export-card-progress .track-bar { height: 5px; }
+.export-card-progress-note {
+  font: 9.5px var(--mono);
+  color: var(--amber);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ingestion-errors-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+.ingestion-errors-head strong { margin: 0; }
+.table-wrap { max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
 .movie-table { min-width: 640px; }
 .movie-table th {
   position: sticky;
@@ -1670,12 +1723,17 @@ select {
 }
 .option-progress-list {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(235px, 1fr));
   gap: 8px;
 }
 .option-progress-item {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
+  width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  box-sizing: border-box;
   padding: 9px 11px;
   border: 1px solid #26262c;
   border-radius: 7px;
@@ -1703,12 +1761,16 @@ select {
   justify-content: space-between;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+  overflow: hidden;
 }
 .option-progress-title {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  flex: 1 1 auto;
   min-width: 0;
+  overflow: hidden;
 }
 .option-progress-title strong {
   font-size: 11.5px;
@@ -1719,6 +1781,7 @@ select {
   white-space: nowrap;
 }
 .option-progress-pct {
+  flex: 0 0 auto;
   font: 700 11px var(--mono);
   color: #e4e4e7;
   white-space: nowrap;
@@ -2045,7 +2108,9 @@ select {
 
 @media (max-width: 640px) {
   .main-content { padding: 0 12px 24px; }
-  .topbar { height: 54px; }
+  .topbar { height: 54px; gap: 8px; }
+  .topbar-left { min-width: 0; flex: 1 1 auto; }
+  .breadcrumb { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 9.5px; }
   .connection-pill { display: none; }
   .page-heading { align-items: flex-start; flex-direction: column; gap: 14px; padding: 18px 0 14px; }
   h1 { font-size: 32px; }
@@ -2079,9 +2144,16 @@ select {
   .user-import-actions button { width: 100%; justify-content: center; }
 
   .rec-grid { grid-template-columns: 1fr; }
+  .rec-card { height: auto; min-height: 118px; max-height: none; }
+  .rec-card-copy { height: auto; min-height: 98px; }
+  .swimlane-row > .rec-card,
+  .swimlane-row > .rec-skel-card { flex: 0 0 min(276px, 78vw); width: min(276px, 78vw); }
   .mining-hub-grid { grid-template-columns: 1fr; }
   .exports-hub-grid { grid-template-columns: 1fr; }
+  .run-viewer-head { flex-wrap: wrap; gap: 8px; }
+  .changes-dialog { width: calc(100vw - 20px); max-width: calc(100vw - 20px); max-height: 90vh; }
   .galaxy-legend-hint { display: none; }
+  .galaxy-hud { font-size: 9px; gap: 6px; padding: 6px 8px; }
   #cluster-canvas { height: 340px; min-height: 320px; }
   .galaxy-stage { min-height: 320px; }
 

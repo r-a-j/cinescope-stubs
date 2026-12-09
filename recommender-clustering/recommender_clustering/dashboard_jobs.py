@@ -409,7 +409,7 @@ class DashboardJobsMixin:
             self.ingestion_stop_event = None
         self.invalidate_caches()
         if status == "completed":
-            self._schedule_auto_cluster_refresh()
+            pass  # Clustering is manual via 'Recompute clusters' to avoid automatic heavy background jobs.
 
     def _run_backfill_raw_payloads(
         self,
@@ -518,7 +518,7 @@ class DashboardJobsMixin:
             self.ingestion_stop_event = None
         self.invalidate_caches()
         if status == "completed":
-            self._schedule_auto_cluster_refresh()
+            pass  # Clustering is manual via 'Recompute clusters' to avoid automatic heavy background jobs.
 
     def _run_retry_failed(
         self,
@@ -612,7 +612,7 @@ class DashboardJobsMixin:
             self.ingestion_stop_event = None
         self.invalidate_caches()
         if status == "completed":
-            self._schedule_auto_cluster_refresh()
+            pass  # Clustering is manual via 'Recompute clusters' to avoid automatic heavy background jobs.
 
     def _run_deep_mining_job(
         self,
@@ -796,7 +796,7 @@ class DashboardJobsMixin:
             self.ingestion_stop_event = None
         self.invalidate_caches()
         if status == "completed" and mode in {"sync_imdb", "reindex_raw_payloads"}:
-            self._schedule_auto_cluster_refresh()
+            pass  # Clustering is manual via 'Recompute clusters' to avoid automatic heavy background jobs.
 
     def _run_ingestion(
         self,
@@ -987,7 +987,7 @@ class DashboardJobsMixin:
             self.ingestion_stop_event = None
         self.invalidate_caches()
         if status == "completed":
-            self._schedule_auto_cluster_refresh()
+            pass  # Clustering is manual via 'Recompute clusters' to avoid automatic heavy background jobs.
 
     def start_export_refresh(self, export_kind: str = ExportKind.MOVIE.value) -> bool:
         total_count = 7 if export_kind == "all_entities" else 1
@@ -1007,6 +1007,8 @@ class DashboardJobsMixin:
                     "currentLabel": EXPORT_LABELS.get(first_kind, first_kind),
                     "completedCount": 0,
                     "totalCount": total_count,
+                    "itemProgress": 0.0,
+                    "itemDetail": "Preparing download…",
                     "startedAt": datetime.now(timezone.utc).isoformat(),
                     "finishedAt": None,
                     "error": None,
@@ -1075,6 +1077,7 @@ class DashboardJobsMixin:
         store: CatalogStore | None = None,
         transactional: bool = True,
         preflight_pair: tuple[Any, Path, Any, Path] | None = None,
+        row_progress: Callable[[int], None] | None = None,
     ) -> dict[str, Any]:
         run_ctx.info(
             f"Resolving latest published Movie daily export pair in {self.export_directory}…"
@@ -1158,6 +1161,7 @@ class DashboardJobsMixin:
                             current_path, file_stat.st_size, file_stat.st_mtime_ns
                         ),
                         transactional=transactional,
+                        row_progress=row_progress,
                     )
                 finally:
                     if owns_store:
@@ -1214,6 +1218,8 @@ class DashboardJobsMixin:
                                 "currentKind": kind,
                                 "currentLabel": label,
                                 "completedCount": pre_idx,
+                                "itemProgress": 0.25,
+                                "itemDetail": f"Downloading & validating {label}…",
                             }
                         )
                     if kind == ExportKind.MOVIE.value:
@@ -1245,6 +1251,7 @@ class DashboardJobsMixin:
 
             for idx, kind in enumerate(kinds):
                 label = EXPORT_LABELS.get(kind, kind)
+                validated_total = preflight[kind][2] if is_all and kind in preflight else 0
                 with self.ingestion_lock:
                     self.export_refresh.update(
                         {
@@ -1252,8 +1259,29 @@ class DashboardJobsMixin:
                             "currentKind": kind,
                             "currentLabel": label,
                             "completedCount": idx,
+                            "itemProgress": 0.05,
+                            "itemDetail": (
+                                f"Preparing {validated_total:,} {label} rows…"
+                                if validated_total
+                                else f"Checking {label}…"
+                            ),
                         }
                     )
+
+                def _on_export_rows(rows_done: int, _total: int = validated_total) -> None:
+                    pct_frac = min(0.95, rows_done / max(1, _total)) if _total else 0.5
+                    detail = (
+                        f"{rows_done:,} / {_total:,} rows"
+                        if _total
+                        else f"{rows_done:,} rows"
+                    )
+                    with self.ingestion_lock:
+                        self.export_refresh.update(
+                            {
+                                "itemProgress": pct_frac,
+                                "itemDetail": detail,
+                            }
+                        )
 
                 if kind == ExportKind.MOVIE.value:
                     comparison = self._sync_movie_export_pair(
@@ -1262,6 +1290,7 @@ class DashboardJobsMixin:
                         store=batch_store,
                         transactional=not is_all,
                         preflight_pair=movie_preflight_pair,
+                        row_progress=_on_export_rows,
                     )
                     synced_summary[kind] = {
                         "snapshot": self.export_path.name,
@@ -1288,6 +1317,13 @@ class DashboardJobsMixin:
                             "rows": existing_rows,
                             "skipped": True,
                         }
+                        with self.ingestion_lock:
+                            self.export_refresh.update(
+                                {
+                                    "itemProgress": 1.0,
+                                    "itemDetail": f"Already synced ({existing_rows:,} rows)",
+                                }
+                            )
                         run_ctx.progress(
                             f"[{idx + 1}/{len(kinds)}] {label} already synced ({snap_path.name}, {existing_rows:,} rows)",
                             metrics={"completedExports": idx + 1, "totalExports": len(kinds)},
@@ -1306,6 +1342,7 @@ class DashboardJobsMixin:
                                     snap_path,
                                     snap_date.isoformat(),
                                     transactional=not is_all,
+                                    row_progress=_on_export_rows,
                                 )
                             finally:
                                 if owns_store:
@@ -1352,6 +1389,8 @@ class DashboardJobsMixin:
                     "currentKind": None,
                     "currentLabel": None,
                     "completedCount": len(kinds) if status == "completed" else self.export_refresh.get("completedCount", 0),
+                    "itemProgress": 1.0 if status == "completed" else 0.0,
+                    "itemDetail": None,
                     "comparison": comparison if comparison is not None else self.export_refresh.get("comparison"),
                     "error": error,
                     "finishedAt": datetime.now(timezone.utc).isoformat(),
@@ -1359,7 +1398,7 @@ class DashboardJobsMixin:
             )
         self.invalidate_caches(include_comparison=True)
         if status == "completed":
-            self._schedule_auto_cluster_refresh()
+            pass  # Clustering is manual via 'Recompute clusters' to avoid automatic heavy background jobs.
 
     def _run_export_refresh(self) -> None:
         run_ctx = self.run_logger.start_run(
@@ -1407,7 +1446,7 @@ class DashboardJobsMixin:
             )
         self.invalidate_caches(include_comparison=True)
         if status == "completed":
-            self._schedule_auto_cluster_refresh()
+            pass  # Clustering is manual via 'Recompute clusters' to avoid automatic heavy background jobs.
 
     def record_user_interaction(
         self,
@@ -1569,7 +1608,7 @@ class DashboardJobsMixin:
         finally:
             self.clustering_lock.release()
             if succeeded:
-                self._schedule_auto_cluster_refresh()
+                pass  # Clustering is manual via 'Recompute clusters' to avoid automatic heavy background jobs.
 
     def heal_status_snapshot(self) -> dict[str, Any]:
         with self.ingestion_lock:

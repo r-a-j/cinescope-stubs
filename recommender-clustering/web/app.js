@@ -133,7 +133,7 @@ if (elements.recAvailabilityFilter) {
 }
 if (elements.refreshMiningHubBtn) {
   elements.refreshMiningHubBtn.addEventListener('click', () => {
-    loadMiningHub(false).catch((err) => showNotice(err.message));
+    loadMiningHub(false, true).catch((err) => showNotice(err.message));
   });
 }
 if (elements.batchPreset) {
@@ -145,6 +145,12 @@ if (elements.batchPreset) {
 }
 if (typeof initScopePicker === 'function') {
   initScopePicker();
+}
+if (elements.dismissErrorsBtn) {
+  elements.dismissErrorsBtn.addEventListener('click', () => {
+    state.dismissedErrorKey = state.lastSeenErrorKey || 'dismissed';
+    if (elements.ingestionErrors) elements.ingestionErrors.hidden = true;
+  });
 }
 if (elements.includeCollectionToggle) {
   elements.includeCollectionToggle.addEventListener('change', () => {
@@ -310,26 +316,28 @@ async function pollLiveStatus() {
     }
     await Promise.all(tasks);
 
-    if (state.exportRefreshRunning && state.pollTick % 2 === 0) {
-      await Promise.all([loadExportsHub(), loadRunLogs(true)]);
+    if (state.exportRefreshRunning && state.pollTick % 2 === 0 && state.activeSection === 'pipeline') {
+      await loadExportsHub();
     } else if (prevExport && !state.exportRefreshRunning) {
       await Promise.all([
         loadOverview(true, true),
         refreshExport(true),
-        loadExportsHub(),
-        loadRunLogs(true)
+        loadActiveSectionData(state.activeSection, true)
       ]);
-      await Promise.all([loadTables(), loadGenres(), loadMovies()]);
     }
 
     if (state.ingestionRunning && state.pollTick % 5 === 0) {
-      await Promise.all([loadRunLogs(true), loadMiningHub(true)]);
+      if (state.activeSection === 'run-logs') {
+        await loadRunLogs(true);
+      } else if (state.activeSection === 'pipeline') {
+        await loadMiningHub(true, true);
+      }
     } else if (prevIngestion && !state.ingestionRunning) {
-      // Stagger post-stop updates instead of firing 9 heavy requests simultaneously
-      await Promise.all([loadOverview(true, true), loadMovies(), loadRunLogs(true), loadMiningHub(true)]);
-      await Promise.all([loadDiagnostics(true), loadTables(), loadGenres()]);
-      await loadUserProfile(false);
-      await Promise.all([loadRecommenderView(), loadClusters(false)]);
+      await Promise.all([
+        loadOverview(true, true),
+        loadUserProfile(false),
+        loadActiveSectionData(state.activeSection, true)
+      ]);
     }
   } catch {
     // Silent background poll resilience
