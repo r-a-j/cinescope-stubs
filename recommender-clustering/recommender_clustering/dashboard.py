@@ -643,6 +643,12 @@ class DashboardHandler(DashboardReadHandlersMixin, BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         if not self._has_local_host() or not self._has_local_origin():
+            try:
+                content_length = int(self.headers.get("Content-Length", "0"))
+                if 0 < content_length <= 4096:
+                    self.rfile.read(content_length)
+            except (ValueError, OSError):
+                pass
             self._send_json(403, {"error": "Localhost access only"})
             return
         request_path = urlsplit(self.path).path

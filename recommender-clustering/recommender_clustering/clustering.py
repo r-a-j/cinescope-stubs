@@ -118,6 +118,8 @@ class CatalogItemFeatures:
     genre_ids: list[int] = field(default_factory=list)
     keywords: list[str] = field(default_factory=list)
     directors: list[tuple[int, str]] = field(default_factory=list)
+    composers: list[tuple[int, str]] = field(default_factory=list)
+    writers: list[tuple[int, str]] = field(default_factory=list)
     cast: list[tuple[int, str]] = field(default_factory=list)
     networks: list[str] = field(default_factory=list)
     lists: list[str] = field(default_factory=list)
@@ -429,14 +431,14 @@ def build_catalog_feature_space(
         key_to_index,
     )
 
-    # Batch-load genres
+    # Batch-load genres (drive join from temp.cluster_feature_keys PK to avoid full table scans)
     for mtype, tid, gid, gname in connection.execute(
         """
         SELECT mg.media_type, mg.tmdb_id, g.id, g.name
-        FROM media_genres mg
-        JOIN temp.cluster_feature_keys fk
-          ON fk.media_type = mg.media_type AND fk.tmdb_id = mg.tmdb_id
-        JOIN genres g ON g.id = mg.genre_id
+        FROM temp.cluster_feature_keys fk
+        CROSS JOIN media_genres mg
+          ON mg.media_type = fk.media_type AND mg.tmdb_id = fk.tmdb_id
+        CROSS JOIN genres g ON g.id = mg.genre_id
         ORDER BY g.name
         """
     ):
@@ -449,25 +451,25 @@ def build_catalog_feature_space(
     for mtype, tid, kw_name in connection.execute(
         """
         SELECT mk.media_type, mk.tmdb_id, k.name
-        FROM media_keywords mk
-        JOIN temp.cluster_feature_keys fk
-          ON fk.media_type = mk.media_type AND fk.tmdb_id = mk.tmdb_id
-        JOIN keywords k ON k.id = mk.keyword_id
+        FROM temp.cluster_feature_keys fk
+        CROSS JOIN media_keywords mk
+          ON mk.media_type = fk.media_type AND mk.tmdb_id = fk.tmdb_id
+        CROSS JOIN keywords k ON k.id = mk.keyword_id
         """
     ):
         idx = key_to_index.get((mtype, tid))
         if idx is not None and len(items[idx].keywords) < 30:
             items[idx].keywords.append(kw_name.lower().strip())
 
-    # Batch-load key directors/creators & lead/recurring cast (deeper for TV aggregate_credits)
+    # Batch-load key directors/creators, composers, writers & lead/recurring cast
     for mtype, tid, ctype, job, billing, pid, pname in connection.execute(
         """
         SELECT mc.media_type, mc.tmdb_id, mc.credit_type, mc.job, mc.billing_order,
                p.id, p.name
-        FROM media_credits mc
-        JOIN temp.cluster_feature_keys fk
-          ON fk.media_type = mc.media_type AND fk.tmdb_id = mc.tmdb_id
-        JOIN people p ON p.id = mc.person_id
+        FROM temp.cluster_feature_keys fk
+        CROSS JOIN media_credits mc
+          ON mc.media_type = fk.media_type AND mc.tmdb_id = fk.tmdb_id
+        CROSS JOIN people p ON p.id = mc.person_id
         WHERE (mc.credit_type = 'crew' AND mc.job IN ('Director', 'Creator', 'Screenplay', 'Writer', 'Original Music Composer'))
            OR (mc.credit_type = 'cast' AND COALESCE(mc.billing_order, 99) < 10)
         ORDER BY mc.credit_type DESC, COALESCE(mc.billing_order, 99) ASC
@@ -479,6 +481,12 @@ def build_catalog_feature_space(
         if ctype == "crew" and job in ("Director", "Creator"):
             if (int(pid), pname) not in items[idx].directors and len(items[idx].directors) < 4:
                 items[idx].directors.append((int(pid), pname))
+        elif ctype == "crew" and job == "Original Music Composer":
+            if (int(pid), pname) not in items[idx].composers and len(items[idx].composers) < 3:
+                items[idx].composers.append((int(pid), pname))
+        elif ctype == "crew" and job in ("Screenplay", "Writer"):
+            if (int(pid), pname) not in items[idx].writers and len(items[idx].writers) < 3:
+                items[idx].writers.append((int(pid), pname))
         elif ctype == "cast":
             if (int(pid), pname) not in items[idx].cast and len(items[idx].cast) < 10:
                 items[idx].cast.append((int(pid), pname))
@@ -494,10 +502,10 @@ def build_catalog_feature_space(
         for mtype, tid, net_name in connection.execute(
             """
             SELECT mn.media_type, mn.tmdb_id, tn.name
-            FROM media_networks mn
-            JOIN temp.cluster_feature_keys fk
-              ON fk.media_type = mn.media_type AND fk.tmdb_id = mn.tmdb_id
-            JOIN tv_networks tn ON tn.id = mn.network_id
+            FROM temp.cluster_feature_keys fk
+            CROSS JOIN media_networks mn
+              ON mn.media_type = fk.media_type AND mn.tmdb_id = fk.tmdb_id
+            CROSS JOIN tv_networks tn ON tn.id = mn.network_id
             """
         ):
             idx = key_to_index.get((mtype, tid))
@@ -509,9 +517,9 @@ def build_catalog_feature_space(
         for mtype, tid, list_id in connection.execute(
             """
             SELECT ml.media_type, ml.tmdb_id, ml.list_id
-            FROM media_lists ml
-            JOIN temp.cluster_feature_keys fk
-              ON fk.media_type = ml.media_type AND fk.tmdb_id = ml.tmdb_id
+            FROM temp.cluster_feature_keys fk
+            CROSS JOIN media_lists ml
+              ON ml.media_type = fk.media_type AND ml.tmdb_id = fk.tmdb_id
             """
         ):
             idx = key_to_index.get((mtype, tid))
@@ -523,9 +531,9 @@ def build_catalog_feature_space(
         for mtype, tid, vcnt in connection.execute(
             """
             SELECT mv.media_type, mv.tmdb_id, COUNT(*)
-            FROM media_videos mv
-            JOIN temp.cluster_feature_keys fk
-              ON fk.media_type = mv.media_type AND fk.tmdb_id = mv.tmdb_id
+            FROM temp.cluster_feature_keys fk
+            CROSS JOIN media_videos mv
+              ON mv.media_type = fk.media_type AND mv.tmdb_id = fk.tmdb_id
             GROUP BY mv.media_type, mv.tmdb_id
             """
         ):
@@ -539,8 +547,8 @@ def build_catalog_feature_space(
             """
             SELECT fk.media_type, fk.tmdb_id, ir.average_rating, ir.num_votes
             FROM temp.cluster_feature_keys fk
-            JOIN media_catalog m ON m.media_type = fk.media_type AND m.tmdb_id = fk.tmdb_id
-            JOIN imdb_ratings ir ON ir.imdb_id = m.imdb_id
+            CROSS JOIN media_catalog m ON m.media_type = fk.media_type AND m.tmdb_id = fk.tmdb_id
+            CROSS JOIN imdb_ratings ir ON ir.imdb_id = m.imdb_id
             """
         ):
             idx = key_to_index.get((mtype, tid))
@@ -553,8 +561,8 @@ def build_catalog_feature_space(
             """
             SELECT fk.media_type, fk.tmdb_id, wm.award_count
             FROM temp.cluster_feature_keys fk
-            JOIN media_catalog m ON m.media_type = fk.media_type AND m.tmdb_id = fk.tmdb_id
-            JOIN wikidata_metadata wm ON wm.wikidata_id = m.wikidata_id
+            CROSS JOIN media_catalog m ON m.media_type = fk.media_type AND m.tmdb_id = fk.tmdb_id
+            CROSS JOIN wikidata_metadata wm ON wm.wikidata_id = m.wikidata_id
             WHERE wm.award_count > 0
             """
         ):
@@ -566,9 +574,9 @@ def build_catalog_feature_space(
         for mtype, tid, vel in connection.execute(
             """
             SELECT pm.media_type, pm.tmdb_id, pm.velocity_ratio
-            FROM media_popularity_momentum pm
-            JOIN temp.cluster_feature_keys fk
-              ON fk.media_type = pm.media_type AND fk.tmdb_id = pm.tmdb_id
+            FROM temp.cluster_feature_keys fk
+            CROSS JOIN media_popularity_momentum pm
+              ON pm.media_type = fk.media_type AND pm.tmdb_id = fk.tmdb_id
             """
         ):
             idx = key_to_index.get((mtype, tid))
@@ -580,9 +588,9 @@ def build_catalog_feature_space(
     for mtype, tid, content in connection.execute(
         """
         SELECT mr.media_type, mr.tmdb_id, SUBSTR(mr.content, 1, 420)
-        FROM media_reviews mr
-        JOIN temp.cluster_feature_keys fk
-          ON fk.media_type = mr.media_type AND fk.tmdb_id = mr.tmdb_id
+        FROM temp.cluster_feature_keys fk
+        CROSS JOIN media_reviews mr
+          ON mr.media_type = fk.media_type AND mr.tmdb_id = fk.tmdb_id
         """
     ):
         key = (mtype, tid)
@@ -622,6 +630,14 @@ def build_catalog_feature_space(
         for pid, _ in item.directors:
             tokens.append(f"dir:{pid}")
             tokens.append(f"dir:{pid}")
+
+        for pid, _ in item.composers[:3]:
+            tokens.append(f"comp:{pid}")
+            if item.original_language in INDIAN_LANGS:
+                tokens.append(f"comp:{pid}")
+
+        for pid, _ in item.writers[:3]:
+            tokens.append(f"writ:{pid}")
 
         for pid, _ in item.cast[:8]:
             tokens.append(f"cast:{pid}")

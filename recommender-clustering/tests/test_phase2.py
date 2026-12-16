@@ -758,6 +758,121 @@ class ClusteringAndRecommenderTests(unittest.TestCase):
         self.assertEqual(snapshot["columns"]["count"], count)
         self.assertTrue(all(z == 0.3 for z in snapshot["columns"]["z"]))
 
+    def test_shared_composer_and_writer_boost_similarity_and_personal_explanations(self) -> None:
+        # Three otherwise identical Tamil dramas: seed + composer match + writer match + neutral control
+        def make_drama(
+            tid: int,
+            title: str,
+            crew: list[dict[str, object]],
+        ) -> dict[str, object]:
+            payload = sample_movie_payload(
+                tid,
+                title,
+                "A coastal town musician confronts family secrets during monsoon season.",
+                [{"id": 18, "name": "Drama"}, {"id": 10402, "name": "Music"}],
+                [{"id": 801, "name": "coastal town"}, {"id": 802, "name": "family secret"}],
+                lang="ta",
+            )
+            payload["vote_average"] = 8.0
+            payload["vote_count"] = 600
+            payload["credits"] = {
+                "cast": [
+                    {
+                        "id": 40_000 + tid,
+                        "name": f"Actor {tid}",
+                        "credit_id": f"cast-{tid}",
+                        "order": 0,
+                    }
+                ],
+                "crew": crew,
+            }
+            return payload
+
+        self.store.store_movie(
+            make_drama(
+                88101,
+                "Seed Symphony",
+                [
+                    {"id": 50001, "name": "Dir Alpha", "department": "Directing", "job": "Director", "credit_id": "c-d1"},
+                    {"id": 51001, "name": "A. R. Rahman", "department": "Sound", "job": "Original Music Composer", "credit_id": "c-m1"},
+                    {"id": 52001, "name": "Sujatha Rangarajan", "department": "Writing", "job": "Screenplay", "credit_id": "c-w1"},
+                ],
+            )
+        )
+        self.store.store_movie(
+            make_drama(
+                88102,
+                "Composer Twin",
+                [
+                    {"id": 50002, "name": "Dir Beta", "department": "Directing", "job": "Director", "credit_id": "c-d2"},
+                    {"id": 51001, "name": "A. R. Rahman", "department": "Sound", "job": "Original Music Composer", "credit_id": "c-m2"},
+                    {"id": 52002, "name": "Writer Beta", "department": "Writing", "job": "Writer", "credit_id": "c-w2"},
+                ],
+            )
+        )
+        self.store.store_movie(
+            make_drama(
+                88103,
+                "Writer Twin",
+                [
+                    {"id": 50003, "name": "Dir Gamma", "department": "Directing", "job": "Director", "credit_id": "c-d3"},
+                    {"id": 51003, "name": "Composer Gamma", "department": "Sound", "job": "Original Music Composer", "credit_id": "c-m3"},
+                    {"id": 52001, "name": "Sujatha Rangarajan", "department": "Writing", "job": "Writer", "credit_id": "c-w3"},
+                ],
+            )
+        )
+        self.store.store_movie(
+            make_drama(
+                88104,
+                "Control Film",
+                [
+                    {"id": 50004, "name": "Dir Delta", "department": "Directing", "job": "Director", "credit_id": "c-d4"},
+                    {"id": 51004, "name": "Composer Delta", "department": "Sound", "job": "Original Music Composer", "credit_id": "c-m4"},
+                    {"id": 52004, "name": "Writer Delta", "department": "Writing", "job": "Screenplay", "credit_id": "c-w4"},
+                ],
+            )
+        )
+
+        sim = recommend_similar_items(
+            self.store.connection, media_type="movie", tmdb_id=88101, limit=10
+        )
+        self.assertEqual(sim["seed"]["composers"], ["A. R. Rahman"])
+        self.assertEqual(sim["seed"]["writers"], ["Sujatha Rangarajan"])
+        by_id = {item["tmdbId"]: item for item in sim["results"]}
+        self.assertGreater(by_id[88102]["score"], by_id[88104]["score"])
+        self.assertGreater(by_id[88103]["score"], by_id[88104]["score"])
+        self.assertIn("Music by A. R. Rahman", by_id[88102]["matchReason"])
+        self.assertIn("Written by Sujatha Rangarajan", by_id[88103]["matchReason"])
+
+        # Favorite composer should boost personal ranking and emit composer explanation
+        backup = sample_cinescope_backup()
+        content = list(backup["content"])  # type: ignore[arg-type]
+        content.append(
+            {
+                "id": "person_51001",
+                "tmdbId": 51001,
+                "mediaType": "person",
+                "lists": ["favorite"],
+                "addedAt": "2026-11-01T10:00:00.000Z",
+                "reaction": "superliked",
+                "payload": {
+                    "id": 51001,
+                    "name": "A. R. Rahman",
+                    "known_for_department": "Sound",
+                },
+            }
+        )
+        backup["content"] = content
+        self.store.import_cinescope_backup(parse_cinescope_backup(backup))
+        personal = recommend_for_user(
+            self.store.connection, user_id="local", mode="discover", limit=20
+        )
+        p_by_id = {item["tmdbId"]: item for item in personal["results"]}
+        self.assertIn(88102, p_by_id)
+        self.assertIn(88104, p_by_id)
+        self.assertGreater(p_by_id[88102]["score"], p_by_id[88104]["score"])
+        self.assertIn("Music by favorite composer A. R. Rahman", p_by_id[88102]["matchReason"])
+
 
 class Phase2DashboardEndpointsTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -978,7 +1093,12 @@ class Phase2DashboardEndpointsTests(unittest.TestCase):
         self.server.export_directory = exports_dir
         previous_run = self.get_json("/api/clusters/status")["runId"]
         self.server._run_multi_export_sync("all_entities")
-        self.wait_for_projection(previous_run)
+
+        # Export sync intentionally leaves cluster recomputation manual (no automatic heavy job)
+        cluster_status = self.get_json("/api/clusters/status")
+        self.assertEqual(cluster_status["runId"], previous_run)
+        self.assertFalse(cluster_status["projectionRunning"])
+        self.assertTrue(cluster_status["projectionDirty"])
 
         # Movies export path, top overview progress, /api/export, and all 7 cards in /api/exports must match today!
         self.assertEqual(self.server.export_path, curr_movie)
@@ -1026,7 +1146,13 @@ class Phase2DashboardEndpointsTests(unittest.TestCase):
         finally:
             store.close()
 
-        diag_before = self.get_json("/api/diagnostics")
+        diag_shallow = self.get_json("/api/diagnostics")
+        self.assertFalse(diag_shallow["healthy"])
+        self.assertEqual(diag_shallow["strandedFetching"], 2)
+        self.assertEqual(diag_shallow["phantomFetched"], 0)
+        self.assertEqual(diag_shallow["failedRetryable"], 1)
+
+        diag_before = self.get_json("/api/diagnostics?deep=1")
         self.assertFalse(diag_before["healthy"])
         self.assertEqual(diag_before["strandedFetching"], 2)
         self.assertEqual(diag_before["phantomFetched"], 1)
@@ -1116,6 +1242,7 @@ class Phase2DashboardEndpointsTests(unittest.TestCase):
             attempts += 1
             raise ConnectionResetError("Simulated Wi-Fi drop")
 
+        # Single-worker deterministic circuit breaker: stops after exactly 5 consecutive failures
         ing_stats: dict[str, int] = {}
         with patch("recommender_clustering.tmdb_ingest.TmdbClient.fetch_movie", new=offline_fetch):
             with self.assertRaisesRegex(RuntimeError, "Network connection appears offline"):
@@ -1129,11 +1256,48 @@ class Phase2DashboardEndpointsTests(unittest.TestCase):
                     stop_on_error=False,
                     db_write_lock=self.server.db_write_lock,
                     stats_out=ing_stats,
+                    max_workers=1,
                 )
 
-        # Circuit breaker must stop after 5 consecutive unreachable items instead of burning all 12!
         self.assertEqual(attempts, 5)
         self.assertEqual(ing_stats["failed"], 5)
+
+        # Multi-worker bounded early-abort: cancels remaining queued items once breaker trips
+        larger_export = Path(self.temp_dir.name) / "many_ids_concurrent.json"
+        larger_export.write_text(
+            "".join(f'{{"id":{9000 + i},"popularity":10.0}}\n' for i in range(30)),
+            encoding="utf-8",
+        )
+        concurrent_attempts = 0
+
+        def offline_fetch_slow(_self: object, _tid: int, _lang: str = "en-US") -> dict[str, object]:
+            nonlocal concurrent_attempts
+            concurrent_attempts += 1
+            time.sleep(0.01)
+            raise ConnectionResetError("Simulated Wi-Fi drop")
+
+        concurrent_stats: dict[str, int] = {}
+        with patch(
+            "recommender_clustering.tmdb_ingest.TmdbClient.fetch_movie",
+            new=offline_fetch_slow,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "Network connection appears offline"):
+                ingest_export(
+                    larger_export,
+                    self.db_path,
+                    "test-token",
+                    None,
+                    "en-US",
+                    requests_per_second=40,
+                    stop_on_error=False,
+                    db_write_lock=self.server.db_write_lock,
+                    stats_out=concurrent_stats,
+                    max_workers=2,
+                )
+
+        self.assertEqual(concurrent_stats["failed"], 5)
+        self.assertGreaterEqual(concurrent_attempts, 5)
+        self.assertLess(concurrent_attempts, 30)
 
         # Verify recomputing clusters while an ingestion run is marked 'running' succeeds without blocking
         with self.server.ingestion_lock:

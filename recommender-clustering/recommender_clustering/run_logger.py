@@ -74,13 +74,20 @@ class RunContext:
     def info(self, message: str) -> None:
         self._write_line("INFO", message)
 
-    def progress(self, message: str, metrics: dict[str, Any] | None = None) -> None:
+    def progress(
+        self,
+        message: str,
+        metrics: dict[str, Any] | None = None,
+        *,
+        persist_db: bool = True,
+    ) -> None:
         self._write_line("PROGRESS", message)
         if metrics:
             with self._lock:
                 self._metrics.update(metrics)
                 merged = dict(self._metrics)
-            self._logger._update_run_metrics(self.run_id, merged)
+            if persist_db:
+                self._logger._update_run_metrics(self.run_id, merged)
 
     def warn(self, message: str) -> None:
         self._write_line("WARN", message)

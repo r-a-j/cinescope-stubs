@@ -749,6 +749,7 @@ def ingest_export(
             in_flight: dict[Future[tuple[str, Any]], int] = {}
             exhausted = False
             stopped_early = False
+            aborted = False
             pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="tmdb-fetch")
             try:
                 while not exhausted or in_flight:
@@ -785,8 +786,14 @@ def ingest_export(
                             exhausted = True
                             continue
                         handle_outcome(tid, outcome)
+            except BaseException:
+                aborted = True
+                for fut in list(in_flight):
+                    fut.cancel()
+                raise
             finally:
-                pool.shutdown(wait=not stopped_early, cancel_futures=stopped_early)
+                cancel_pending = stopped_early or aborted
+                pool.shutdown(wait=not cancel_pending, cancel_futures=cancel_pending)
     finally:
         client.close()
         if stats_out is not None:

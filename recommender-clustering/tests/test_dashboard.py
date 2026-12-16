@@ -223,9 +223,9 @@ class DashboardServerTests(unittest.TestCase):
             urlopen(f"{self.base_url}/api/overview", timeout=3)
 
         self.assertEqual(response.exception.code, 500)
-        self.assertIn(
-            "Unable to calculate ingestion progress", response.exception.read().decode()
-        )
+        body = response.exception.read().decode()
+        self.assertIn("Unable to read catalog summary", body)
+        self.assertIn("Invalid TMDB movie ID on export line 1", body)
 
     def test_daily_refresh_updates_inventory_and_persists_active_snapshot(self) -> None:
         export_directory = Path(self.temp_dir.name) / "exports"

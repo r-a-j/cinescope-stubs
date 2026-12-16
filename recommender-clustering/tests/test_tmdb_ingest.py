@@ -281,7 +281,12 @@ class CatalogStoreTests(unittest.TestCase):
             Path(self.temp_dir.name) / "tv_ids.json",
             "2026-12-01",
         )
-        diagnostics = inspect_catalog_integrity(self.store.connection)
+        shallow = inspect_catalog_integrity(self.store.connection)
+        self.assertEqual(shallow["missingMovieInventoryCatalog"], 0)
+        self.assertEqual(shallow["missingTvInventoryCatalog"], 0)
+        self.assertTrue(shallow["healthy"])
+
+        diagnostics = inspect_catalog_integrity(self.store.connection, deep_check=True)
 
         self.assertEqual(diagnostics["missingMovieInventoryCatalog"], 1)
         self.assertEqual(diagnostics["missingTvInventoryCatalog"], 1)
@@ -443,18 +448,46 @@ class CatalogStoreTests(unittest.TestCase):
         )
 
     def test_invalid_payload_rolls_back_without_catalog_row(self) -> None:
-        invalid = movie_payload()
-        invalid["credits"] = {
+        # Missing title must be rejected strictly before writing any row
+        no_title = movie_payload()
+        no_title["title"] = "   "
+        with self.assertRaises(ValueError):
+            self.store.store_movie(no_title)
+        self.assertEqual(
+            self.store.connection.execute("SELECT COUNT(*) FROM media_catalog").fetchone(),
+            (0,),
+        )
+
+        # A mid-transaction IntegrityError while storing child relations must roll back atomically
+        valid = movie_payload()
+        with patch.object(
+            self.store,
+            "_store_credits",
+            side_effect=sqlite3.IntegrityError("simulated child credit failure"),
+        ):
+            with self.assertRaises(sqlite3.IntegrityError):
+                self.store.store_movie(valid)
+        self.assertEqual(
+            self.store.connection.execute("SELECT COUNT(*) FROM media_catalog").fetchone(),
+            (0,),
+        )
+        self.assertEqual(
+            self.store.connection.execute("SELECT COUNT(*) FROM media_raw_payloads").fetchone(),
+            (0,),
+        )
+
+        # Duplicate TMDB credit_ids in a real payload are deduplicated cleanly via INSERT OR IGNORE
+        dup_credits = movie_payload()
+        dup_credits["credits"] = {
             "cast": [
                 {"id": 701, "name": "Duplicate Credit", "credit_id": "same-credit"},
                 {"id": 702, "name": "Duplicate Credit", "credit_id": "same-credit"},
             ]
         }
-        with self.assertRaises(sqlite3.IntegrityError):
-            self.store.store_movie(invalid)
+        self.store.store_movie(dup_credits)
         self.assertEqual(
-            self.store.connection.execute("SELECT COUNT(*) FROM media_catalog").fetchone(),
-            (0,),
+            self.store.connection.execute("SELECT COUNT(*) FROM media_credits").fetchone(),
+            (1,),
         )
 
     def test_catalog_schema_has_no_inline_raw_json_or_expiry_column(self) -> None:

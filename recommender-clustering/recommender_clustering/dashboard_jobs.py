@@ -1182,6 +1182,7 @@ class DashboardJobsMixin:
                 "movieAdded": comparison["added"],
                 "movieRemoved": comparison["removed"],
             },
+            persist_db=store is None,
         )
         return comparison
 
@@ -1351,6 +1352,7 @@ class DashboardJobsMixin:
                         run_ctx.progress(
                             f"[{idx + 1}/{len(kinds)}] {label} already synced ({snap_path.name}, {existing_rows:,} rows)",
                             metrics={"completedExports": idx + 1, "totalExports": len(kinds)},
+                            persist_db=batch_store is None,
                         )
                     else:
                         run_ctx.info(
@@ -1378,6 +1380,7 @@ class DashboardJobsMixin:
                         run_ctx.progress(
                             f"[{idx + 1}/{len(kinds)}] Synced {label}: {count:,} rows ({snap_path.name})",
                             metrics={"completedExports": idx + 1, "totalExports": len(kinds)},
+                            persist_db=batch_store is None,
                         )
                 completed_kinds.append(kind)
 

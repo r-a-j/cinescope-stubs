@@ -290,6 +290,7 @@ class DashboardReadHandlersMixin:
     def _serve_diagnostics(self, query: dict[str, list[str]]) -> None:
         default_uid = self.server.active_backup_user_id or "__none__"
         user_id = query.get("userId", [default_uid])[0].strip() or default_uid
+        deep_check = query.get("deep", ["0"])[0].strip().lower() in {"1", "true"}
         connection = self._connect()
         if connection is None:
             return
@@ -302,7 +303,7 @@ class DashboardReadHandlersMixin:
                 connection,
                 user_id=user_id,
                 ingestion_running=ingestion_running,
-                deep_check=False,
+                deep_check=deep_check,
             )
         except sqlite3.Error as error:
             self._send_json(500, {"error": f"Unable to inspect diagnostics: {error}"})

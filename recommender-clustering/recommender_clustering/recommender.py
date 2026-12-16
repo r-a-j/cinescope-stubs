@@ -84,6 +84,8 @@ def _serialize_catalog_card(
         "genres": item.genres[:4],
         "keywords": item.keywords[:5],
         "directors": [name for _, name in item.directors[:2]],
+        "composers": [name for _, name in item.composers[:2]],
+        "writers": [name for _, name in item.writers[:2]],
         "weightedRating": round(item.weighted_rating, 2),
         "voteAverage": round(item.vote_average, 1),
         "voteCount": item.vote_count,
@@ -192,6 +194,7 @@ def recommend_similar_items(
     region: str | None = None,
     availability: str = "any",
     space: CatalogFeatureSpace | None = None,
+    use_graph_edges: bool = True,
 ) -> dict[str, Any]:
     """Scenario 1: Hybrid Item-to-Item similarity with multi-view features & explainability."""
     fspace = space or get_cached_feature_space(
@@ -211,21 +214,26 @@ def recommend_similar_items(
 
     # Load direct TMDB recommendation/similar edges from seed
     edge_bonuses: dict[tuple[str, int], float] = {}
-    for edge_kind, t_type, t_id, rank_order in connection.execute(
-        """
-        SELECT edge_kind, target_type, target_id, rank_order
-        FROM media_edges
-        WHERE source_type = ? AND source_id = ?
-        """,
-        (media_type, int(tmdb_id)),
-    ):
-        decay = max(0.35, 1.0 - (int(rank_order) * 0.03))
-        weight = (1.0 if edge_kind == "recommendation" else 0.65) * decay
-        key = (t_type, int(t_id))
-        edge_bonuses[key] = max(edge_bonuses.get(key, 0.0), weight)
+    if use_graph_edges:
+        for edge_kind, t_type, t_id, rank_order in connection.execute(
+            """
+            SELECT edge_kind, target_type, target_id, rank_order
+            FROM media_edges
+            WHERE source_type = ? AND source_id = ?
+            """,
+            (media_type, int(tmdb_id)),
+        ):
+            decay = max(0.35, 1.0 - (int(rank_order) * 0.03))
+            weight = (1.0 if edge_kind == "recommendation" else 0.65) * decay
+            key = (t_type, int(t_id))
+            edge_bonuses[key] = max(edge_bonuses.get(key, 0.0), weight)
 
     seed_dirs = {pid for pid, _ in seed.directors}
     seed_dir_names = {pid: name for pid, name in seed.directors}
+    seed_comps = {pid for pid, _ in seed.composers}
+    seed_comp_names = {pid: name for pid, name in seed.composers}
+    seed_writers = {pid for pid, _ in seed.writers}
+    seed_writer_names = {pid: name for pid, name in seed.writers}
     seed_cast = {pid for pid, _ in seed.cast}
     seed_cast_names = {pid: name for pid, name in seed.cast}
     seed_kws = set(seed.keywords)
@@ -284,15 +292,25 @@ def recommend_similar_items(
             continue
 
         cand_dirs = {pid for pid, _ in cand.directors}
+        cand_comps = {pid for pid, _ in cand.composers}
+        cand_writers = {pid for pid, _ in cand.writers}
         cand_cast = {pid for pid, _ in cand.cast}
         shared_dirs = seed_dirs & cand_dirs
+        shared_comps = seed_comps & cand_comps
+        shared_writers = seed_writers & cand_writers
         shared_cast = seed_cast & cand_cast
         shared_kws = [kw for kw in cand.keywords if kw in seed_kws]
         shared_genres = [g for g in cand.genres if g in seed_genres and g != "Drama"]
         shared_lists_cnt = len(seed_lists & set(cand.lists)) if seed_lists and cand.lists else 0
 
-        people_score = min(1.0, len(shared_dirs) * 0.70 + len(shared_cast) * 0.30)
-        graph_score = edge_bonuses.get(cand.media_key, 0.0)
+        people_score = min(
+            1.0,
+            len(shared_dirs) * 0.70
+            + len(shared_comps) * 0.50
+            + len(shared_writers) * 0.45
+            + len(shared_cast) * 0.30,
+        )
+        graph_score = edge_bonuses.get(cand.media_key, 0.0) if use_graph_edges else 0.0
         list_bonus = min(0.08, shared_lists_cnt * 0.025)
         quality_norm = min(1.0, max(0.0, (cand.weighted_rating - 5.2) / 3.8))
         lang_bonus = 0.04 if cand.original_language == seed.original_language else 0.0
@@ -319,16 +337,27 @@ def recommend_similar_items(
         if shared_dirs:
             dname = seed_dir_names[next(iter(shared_dirs))]
             reasons.append(f"Shares creator/director {dname}")
+        elif shared_comps:
+            cname = seed_comp_names[next(iter(shared_comps))]
+            reasons.append(f"Music by {cname}")
+        elif shared_writers:
+            wname = seed_writer_names[next(iter(shared_writers))]
+            reasons.append(f"Written by {wname}")
         elif shared_cast:
             cname = seed_cast_names[next(iter(shared_cast))]
             reasons.append(f"Co-stars {cname}")
 
-        if shared_lists_cnt >= 2:
-            reasons.append(f"co-listed in {shared_lists_cnt} curated lists")
-        elif shared_kws:
-            reasons.append(f"themes: {', '.join(shared_kws[:3])}")
-        elif shared_genres:
-            reasons.append(f"{' × '.join(shared_genres[:2])} DNA")
+        if shared_dirs and shared_comps:
+            extra_comps = shared_comps - shared_dirs
+            if extra_comps:
+                reasons.append(f"music by {seed_comp_names[next(iter(extra_comps))]}")
+        if len(reasons) < 2:
+            if shared_lists_cnt >= 2:
+                reasons.append(f"co-listed in {shared_lists_cnt} curated lists")
+            elif shared_kws:
+                reasons.append(f"themes: {', '.join(shared_kws[:3])}")
+            elif shared_genres:
+                reasons.append(f"{' × '.join(shared_genres[:2])} DNA")
 
         if graph_score >= 0.6 and not reasons:
             reasons.append(f"Direct audience neighbor of {seed.title}")
@@ -376,6 +405,8 @@ def recommend_similar_items(
             "genres": seed.genres,
             "keywords": seed.keywords[:8],
             "directors": [name for _, name in seed.directors],
+            "composers": [name for _, name in seed.composers],
+            "writers": [name for _, name in seed.writers],
         },
         "results": cards,
     }
@@ -1075,16 +1106,25 @@ def recommend_for_user(
         )
         qual_norm = min(1.0, max(0.15, (cand.weighted_rating - 5.0) / 4.0))
 
-        # Check Favorite Artist / Director match & disliked artist penalty
+        # Check Favorite Artist / Director / Composer / Writer match & disliked artist penalty
         matched_fav_person: str | None = None
+        matched_person_role: str | None = None
         matched_person_reaction: str | None = None
         has_disliked_person = False
-        for pid, _ in cand.directors + cand.cast:
-            if pid in disliked_people_ids:
-                has_disliked_person = True
-            if matched_fav_person is None and pid in fav_people_map:
-                matched_fav_person = fav_people_map[pid]["name"]
-                matched_person_reaction = fav_people_map[pid].get("reaction")
+        credit_groups = (
+            ("director", cand.directors),
+            ("composer", cand.composers),
+            ("writer", cand.writers),
+            ("cast", cand.cast),
+        )
+        for role, people_list in credit_groups:
+            for pid, _ in people_list:
+                if pid in disliked_people_ids:
+                    has_disliked_person = True
+                if matched_fav_person is None and pid in fav_people_map:
+                    matched_fav_person = fav_people_map[pid]["name"]
+                    matched_person_role = role
+                    matched_person_reaction = fav_people_map[pid].get("reaction")
         if matched_fav_person:
             person_bonus = (
                 0.20
@@ -1153,7 +1193,12 @@ def recommend_for_user(
         fits_isl_genre = bool(set(cand.genres) & isl_top_genres)
 
         if matched_fav_person:
-            reason = f"Features favorite artist {matched_fav_person}"
+            if matched_person_role == "composer":
+                reason = f"Music by favorite composer {matched_fav_person}"
+            elif matched_person_role == "writer":
+                reason = f"Written by favorite writer {matched_fav_person}"
+            else:
+                reason = f"Features favorite artist {matched_fav_person}"
             if island_label and island_sim >= 0.44 and fits_isl_lang and fits_isl_genre:
                 reason += f" · fits {island_label}"
             elif cand.genres:
@@ -1179,6 +1224,7 @@ def recommend_for_user(
                 "island_idx": best_island_idx,
                 "island_label": island_label,
                 "matched_person": matched_fav_person,
+                "matched_person_role": matched_person_role,
                 "reason": reason,
             }
         )
@@ -1332,10 +1378,16 @@ def recommend_for_user(
                 pct = int(round(65 + min(33.0, (l_score / max(0.50, lane_peak)) * 32.0)))
                 if e.get("matched_person"):
                     shared_g_list = [g for g in it.genres if g in isl_genres] or it.genres[:2]
+                    role = e.get("matched_person_role")
+                    prefix = (
+                        "Music by"
+                        if role == "composer"
+                        else ("Written by" if role == "writer" else "Features")
+                    )
                     l_reason = (
-                        f"Features {e['matched_person']} · {' × '.join(shared_g_list[:2])}"
+                        f"{prefix} {e['matched_person']} · {' × '.join(shared_g_list[:2])}"
                         if shared_g_list
-                        else f"Features favorite artist {e['matched_person']}"
+                        else f"{prefix} {e['matched_person']}"
                     )
                 elif seeds_sub:
                     l_reason = f"Matches {isl_label} ({seeds_sub})"
